@@ -97,3 +97,40 @@ A second controller no longer loops on "The gamer profile has changed", and the 
 D-pad, the left stick and A / B / + (both in [switch-port-log.md](switch-port-log.md)). Only the NRO changed: the
 installer's `release/tekken6-nx.nro` and the manifest's `nro_sha256` and `version`; the shader files are the same.
 Notes: [release-notes/v1.0.1.md](release-notes/v1.0.1.md).
+
+## Release 2.0.0 (prepared 2026-12-15)
+
+The port on renut_nx_ultimate_base (port 773), PGO-optimised. Notes:
+[release-notes/v2.0.0.md](release-notes/v2.0.0.md); what changed and how it was checked:
+[switch-port-log.md](switch-port-log.md), "2026-12-15: the 2.0 installer and the release test".
+
+- **NRO:** `app/out/switch-release` (a new folder: `-DBANJO_PGO=use -DBANJO_SWITCH_LTO=ON
+  -DBANJO_RENUT_RELEASE_SHADERS=ON`, `SASRT_HOT_IN_PLACE` on), 65.0 MB. `tools/pgo_profile_check.py` reports no source
+  without its profile. The release asset is still named `tekken6-nx.nro`, so a player's forwarder keeps working.
+- **Two tags the installer must match**, both in `app/src/renut_engine/gpu/banjo_renut_deko3d.cpp`: `kInstalledTag`
+  (`renut7-ultglsl1`, the GLSL package; 1.x `renut7-bnxglsl1`) and `kCacheTag` (`uam110-sw8-bnx7`, the DKSH cache;
+  1.x `bnx4`). The installer's `lib/package.js` and `lib/variants.js` carry them, and its `tools/make_release.py` now
+  stops when either differs from the port's. A cache with another tag is not an error on the console: it is started
+  over, every variant is compiled again in the background, and the GPU draws with generic variants meanwhile (the first
+  2.0 test package: about 20 ms of GPU a frame in Cemetery instead of 14, 48-52 fps).
+- **The pipeline list** (`--pipeline-list`) must come from a console that ran a 2.0 build: 2.0 writes version 9, and a
+  1.x list (version 4) is read with its newer key fields generic, so its variants may miss specialised ones 2.0 asks
+  for (not measured: the release was made from a 2.0 list instead). The 2.0 release uses a list from the test sessions on 2.0 builds (36,682 pipelines, 6,366 stage variants).
+- **The translator** of the page sets `userClipPlane` as the native one does (every vertex shader writes the clip
+  distance); the page's `wasm/uam.wasm` is rebuilt from this tree and gives the same DKSH as the native `uam.exe`, byte
+  for byte, on a sample of 41 shaders.
+- **In Node** (`test/full_node.mjs --reference --threads=4 --glsl-threads=4`): 5,908 shaders, 13,045 variants, no
+  failure, 1,181 s.
+- **Console test of the release files** (the zip's files, the NRO unchanged, a log toml only for the measurement): the
+  DKSH cache read with 13,174 variants; one shader compiled on the console in a 3-minute Cemetery session; 783 draws
+  with a generic variant (the 1.x-tagged package: 463,163); fights at 59.8-60.0 fps over 10 s, 1 % lows 39-48 fps.
+- **Logs:** the NRO writes none (`log_level = "off"` in the built-in settings). A player adds `log_level = "info"` to
+  `tekken6.toml` for a report (the notes say how). Each start writes a new `renut_NNN.log` and old ones are never
+  deleted (`NextSequentialLogPath`), so logs on by default would need a limit first.
+- **Published 2026-12-15:** the snapshot on `main`, the tag `v2.0.0` with `tekken6-nx.nro` and `LICENSES.txt`, and the
+  installer's `v2` branch on its `main` (GitHub Pages).
+- **The page's memory** (Edge, 16 GB computer, 12 threads: 4 GLSL workers, 11 uam workers): 1.2-1.9 GB above the
+  browser's own for most of the 20 minutes, and one peak of about 5 GB above it for some 10 s at the end of the uam
+  compiles, just before the zip's first bytes (in both runs; Node rises there by about 0.6 GB). Not from the compiles,
+  the workers' end or the cache's assembly (each tried alone in Edge, no rise); not traced further. The zip made in Edge
+  is byte for byte the Node one.

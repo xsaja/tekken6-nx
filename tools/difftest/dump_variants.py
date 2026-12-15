@@ -5,7 +5,7 @@ defines) the pipeline lists make of some shaders, for uam_ops.py / difftest_game
     python tools/difftest/dump_variants.py --list pipeline_list.bin [--list ...] [--glsl DIR] --out DIR HASH [HASH ...]
 
 HASH: ps_<16 hex> or vs_<16 hex>. Each variant goes to <out>/<prefix>_<hash>_<n>.glsl, most-used first is not known
-(the lists do not count draws): in list order. Game data: write under the build tree or a temporary folder only.
+(the lists do not count draws): in list order. Game data: write under the build tree or the scratchpad only.
 """
 import argparse
 import os

@@ -9,7 +9,7 @@
 82179998 185 console samples, 136 instructions, 7 direct callees
 8263E6B8 157 console samples, 180 instructions, 3 direct callees
 82545A70 142 console samples, 212 instructions, 21 direct callees
-82533C00 123 console samples, 72 instructions, 0 direct callees
+# tekken6-nx (2026-12-12, rebase PC verify ult_verify5): left out, its copy differed from the original three passes in a row: v0 left as FLT_MAX where the original leaves a NaN. Was: 82533C00 123 console samples, 72 instructions, 0 direct callees
 8251C5E0 108 console samples, 122 instructions, 6 direct callees
 8218A5E0 102 console samples, 210 instructions, 0 direct callees
 82543D40 102 console samples, 230 instructions, 13 direct callees
@@ -71,7 +71,6 @@
 825C4EF8 27 console samples, 234 instructions, 3 direct callees
 825423D8 27 console samples, 160 instructions, 3 direct callees
 82218618 27 console samples, 98 instructions, 2 direct callees
-824B4888 26 console samples, 531 instructions, 12 direct callees
 82332D48 26 console samples, 46 instructions, 3 direct callees
 82522B18 25 console samples, 72 instructions, 1 direct callees
 82179868 25 console samples, 38 instructions, 1 direct callees
@@ -181,7 +180,7 @@
 82575DD8 9 console samples, 98 instructions, 11 direct callees
 822399C0 9 console samples, 136 instructions, 6 direct callees
 8222FBB0 9 console samples, 78 instructions, 2 direct callees
-825341F0 9 console samples, 48 instructions, 5 direct callees
+# tekken6-nx (2026-12-12, rebase PC verify ult_verify5): left out, its copy differed from the original three passes in a row: v0 as in 82533C00 (it calls it). Was: 825341F0 9 console samples, 48 instructions, 5 direct callees
 8252E320 9 console samples, 44 instructions, 5 direct callees
 8251D0C8 9 console samples, 42 instructions, 3 direct callees
 823BA350 9 console samples, 52 instructions, 6 direct callees
@@ -302,7 +301,6 @@
 8241D8A0 4 console samples, 54 instructions, 5 direct callees
 82532A88 4 console samples, 128 instructions, 13 direct callees
 82577858 4 console samples, 74 instructions, 0 direct callees
-824B3040 4 console samples, 258 instructions, 3 direct callees
 825B4FE0 4 console samples, 126 instructions, 3 direct callees
 8227F8E8 4 console samples, 24 instructions, 1 direct callees
 82511D20 4 console samples, 212 instructions, 3 direct callees
@@ -494,7 +492,7 @@
 82230A58 2 console samples, 40 instructions, 2 direct callees
 82537BD0 2 console samples, 24 instructions, 3 direct callees
 8257A658 2 console samples, 430 instructions, 19 direct callees
-82196F18 2 console samples, 158 instructions, 5 direct callees
+# tekken6-nx (2026-12-12, rebase PC verify ult_verify5): left out, its copy differed from the original three passes in a row: a byte store 0x00 where the original stores 0x41. Was: 82196F18 2 console samples, 158 instructions, 5 direct callees
 822DE898 2 console samples, 24 instructions, 1 direct callees
 825710C0 2 console samples, 22 instructions, 1 direct callees
 822C4AF0 2 console samples, 212 instructions, 36 direct callees

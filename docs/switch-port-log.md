@@ -1981,3 +1981,197 @@ by position), and ImGui moves its cursor with the D-pad only (its left stick scr
 Now the game's default button has the focus and the cursor shows from the start; the D-pad and the left stick (read by
 the dialog: left or up for the previous button, right or down for the next, repeating) move it; A, B or + accept.
 Console: the D-pad, the stick and the buttons all choose "Create Save Data".
+
+## SMAA on by default (2026-12-06)
+
+The renderer's SMAA 1x (`banjo_renut_smaa`, from banjo-nx) runs right after a draw with one of the pixel shaders of
+`banjo_renut_smaa_after_ps`, the frame's final composite, before the HUD. Its default was Nuts & Bolts' shader, which
+Tekken never draws, so SMAA never ran although the Switch defaults turned it on.
+
+PC draw log of a fight frame (`banjo_renut_diag_draw_log_s`, `out/pc_runs/smaa_drawlog2`): the scene and the
+post-processing end in the 1024x576 target (bloom chain at 512x288, 256x144, 128x72, fmt 11), then pixel shader
+`D1B17C6623378102` copies the finished scene into the 1280x720 front target, and the HUD and 2D layer
+(`38FFFB8FB02A2068`) are drawn over it. Menu frames have the same copy first. Dialog frames also use that shader for a
+copy into a 1024x576 target earlier in the frame (`out/pc_runs/dlg_ref2`); SMAA runs once a frame, so it would land on
+the wrong copy.
+
+Change:
+- `banjo_renut_smaa_after_ps` defaults to `D1B17C6623378102`.
+- `banjo_renut_composite_min_width` (new, default 1280, guest pixels): a composite draw counts only when its target is
+  at least that wide, so only the copy into the front target runs SMAA (and the internal-resolution upscale that
+  follows the composite, `ui_scale.cpp`).
+- `banjo_renut_smaa` defaults to true on the PC too (the Switch defaults already had it).
+
+SMAA therefore works on the 1280x720 image (1920x1080 docked, at the display's scale) before the HUD, so the HUD and
+text stay sharp. PC check (`out/pc_runs/smaa_on2` against `smaa_off`): SMAA ran on every frame
+("[smaa] textures made for 1280x720"), fight edges are smoothed, and the menus and HUD are unchanged. Turn it off with
+`banjo_renut_smaa = false` in `tekken6.toml`.
+
+## Docked: the 3D image at the game's resolution (2026-12-07)
+
+Players reported fights in docked mode around 50 fps, even with overclocking. Until now Tekken's final composite was
+never recognised (previous section), so every frame was drawn at the display's scale: 1.5x when docked (the scene at
+1536x864, everything into a 1920x1080 swapchain). The GPU profile of 2026-11-21 (Cemetery, docked) gave 13.0-13.8 ms a
+frame, about 6 ms of it the 1536x864 draws, against 16.7 ms for 60 fps.
+
+With the composite recognised, the renderer separates the two scales: `banjo_renut_render_height_docked` for the 3D
+image of gameplay frames, `banjo_renut_display_height_docked` for the HUD and the swapchain. The Switch defaults now
+set `banjo_renut_render_height_docked = 720` (1x: the scene at the game's own 1024x576, as on the Xbox 360) and keep
+`banjo_renut_display_height_docked = 1080`. After the composite and SMAA, the 1280x720 image is scaled to 1920x1080
+(`ui_scale.cpp`) and the HUD and text are drawn over it at 1080. Menus and loading screens (no composite for half a
+second) are still drawn whole at the display's scale. A player who prefers the sharper 3D image can set
+`banjo_renut_render_height_docked = 1080` in `tekken6.toml`. Console check pending.
+
+## The glare on bright stages: `tekken_glare_scale` (2026-12-07)
+
+Players pointed at a strong white halo around light clothes on Mystical Forest (Lili's white outfit), on the console
+and on the PC alike. Reached on the PC with an input script (Offline mode, Practice, Lili against Lili, Mystical
+Forest: `out/pc_runs/forest_nav4`) and a draw log of a fight frame (`out/pc_runs/forest_draw`). The post-processing of
+a frame, after the scene:
+
+- `981C026C2CB03500`: the scene and its depth to 512x288; `BB379BACD4B4C4B5` blends the previous frame's 512x288 copy
+  over the scene, weighted by its alpha.
+- `5CBF049D44741C2B`: the scene down to 512x288, 256x144 and 128x72.
+- `6A8F7FD504273789`, the glare's bright pass at 128x72: `saturate(colour - g_fBaseLuminance)` scaled by
+  `g_fHdrRange`, by a depth fade (`g_vGlareRange`, `g_fPower`) and by `1 - 2 * alpha` of the scene.
+- `ED83936AC69008B1`, twice: a 14-tap blur, times `g_fGlareScale`.
+- The tone map (`676180D877E254BE` here, `599852824B543072` on another stage): `(scene + offset + saturate(1 /
+  g_fGlareHdrRange - scene) * glare) * scale`, then a gamma per channel. The glare is added most where the scene is
+  darker, so a bright outfit on a bright stage gets a wide halo over the darker forest around it.
+
+Checked and ruled out: the post-processing targets are 8_8_8_8 on the console (the PC's `renut_post_process_precision
+= "High"` makes them 16-bit; the Switch keeps "Game", 8-bit, and has the same halo), and a test that gave their
+alpha 2 bits changed nothing. Nothing points to an error of the port: it is the game's own glare.
+
+Option `tekken_glare_scale` (NOT exact, on request; 1 = the game's): a target the glare blur wrote last has its
+resolves drawn (`DrawResolveCopy`, `resolve_copy_ps.hlsl` with `param1` set) with the colour times the square root of
+the factor; the blur is linear and runs twice, so the glare is scaled by the factor. On the PC those resolves are drawn
+instead of copied (128x72, negligible). PC comparison at the same moment (`out/pc_runs/forest_glare_*`): 0.5 leaves a
+faint halo, 0 none.
+Default on the Switch: 0.5 (`katamari_switch_defaults.toml`), chosen from that comparison. The player's file
+(`tekken6.toml`, written from `app/katamari_switch.toml` when missing) now lists `tekken_glare_scale`,
+`banjo_renut_smaa` and `banjo_renut_render_height_docked` with their defaults.
+
+## Two bulk copies out of the list: sub_824B3040 and sub_824B4888 (2026-12-07)
+
+On the PC with the bulk copies on (`banjo_cpu_native_bulk`, the Switch's setting), the game stopped about 20 s after
+start with `[FATAL] Call to invalid or unregistered function at guest address 0x00011C00 from 0x00000000`; with them
+off it ran. The guard had also reported one `DIFFERENCE` at boot, in `sub_824B3040` (4 console samples): the copy
+reached a call outside itself where the original statements did not.
+
+- `sub_824B3040` left `localized_bulk.txt` first: no more differences, but the same stop. So it was not the cause, and
+  its copy stays out anyway (it differed from the original).
+- Bisection with a PC `renut.toml` beside the executable (each step turns off the bulk copies outside one half, a
+  45 s run, the stop or not; 10 steps): `sub_824B4888` (26 console samples, 531 instructions). Confirmed both ways:
+  with only its copy on the game stops, with all but it on it does not. It is a memory allocator of the game's
+  (`RtlEnterCriticalSection`, `NtAllocateVirtualMemory`, `KeBugCheckEx`): its real calls cannot be repeated, so the
+  guard never compares it, which is why no difference was ever reported. A wrong allocation corrupts memory and
+  surfaces later as the jump to 0x00011C00.
+
+Both removed from `app/src/cpu/hot/localized_bulk.txt` (and their hooks from `banjo_hot_bulk_2.inc` /
+`banjo_hot_bulk_3.inc`; `tools/post_codegen.py` writes them from the list at the next codegen). PC check
+(`out/pc_runs/bulk_check2`, bulk copies on, 150 s through the menus into a Practice fight with attacks): no stop,
+757 of 978 bulk copies reached, 44,903 calls compared, 0 differences. The Switch has run that copy all along without a
+reported crash; the console build gets the same list from now on.
+
+## The rebase onto renut_nx_ultimate_base (2026-12-11 to 2026-12-13)
+
+From 2026-12-11 the port lives on [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base)
+(branch `ultimate`): the base's renderer, shader translator, SDK and tools, with Tekken 6's layer grafted on piece by
+piece (one commit each; where the base already had a later form of one of our fixes, the base's form was kept). The
+order, every graft and the checks are in [ultimate-rebase-plan.md](ultimate-rebase-plan.md) and
+[ultimate-rebase-inventory.md](ultimate-rebase-inventory.md); keeping it in step with the base is
+[ultimate-sync.md](ultimate-sync.md). This chapter is the summary; the console numbers are in the plan.
+
+What changed for the player, each checked on the console:
+
+- **The glare (`tekken_glare_scale`) works on the Switch.** The base hands a resolve over instead of copying it when it
+  can (`banjo_deko3d_color_handover`), and the glare blur's resolves were handed over, so the scale was never drawn. The
+  glare blur's resolve is no longer handed over when the scale is not 1 (`render/draw.cpp`, `ResolveTargetsLocked`).
+  Console (Z6): 1x, 0.5x and 0 all apply. The default is now 0 (none), and the game menu has a row for it that applies at
+  once.
+- **Menu and controllers** (Z4): the game menu opens on L3 + R3; the Switch layout by letter is the default
+  (`input_xbox_layout = false`); L+R+ZR goes to the game (the menu has a Controllers row instead); in handheld mode the
+  console's own Joy-Cons are player 1, also after undocking. Two players each on one Joy-Con held sideways work (Z7
+  build).
+- **Docked resolution:** the 3D image is 720 high docked as in handheld (`banjo_renut_render_height_docked = 720`, the
+  game's own 1024x576 scaled; the HUD and text at 1080), and the game menu's docked row goes up to 1920x1080. Console
+  tests docked with the CPU overclocked to the maximum did not hold a steady 60 fps at 1080, and 900 was the most that
+  came close, so 720 stays the default.
+
+Frame pacing and CPU (Cemetery practice, handheld, stock clocks; details and tables in the plan):
+
+- **The renderer's 10 s report** was built on the game thread and written with a synchronous file sink: 41-162 ms
+  (median 57) once every 10 s in builds with a log. `log_file_writer` is now on (a writer thread), and a path that fails
+  again and again is logged at its 1st, 2nd, 4th, 8th... failure only. Z1 against Z7: the report 57 ms to 0.99 ms
+  (median), the mean 1 % low 19.8 to 30.3 fps. Players' builds have no log (`log_level = "off"`), so this only ever
+  touched test builds.
+- **`tekken_skin_side = 5`** (the skinning workers' output bound by the GPU from a ring, without the render thread's
+  conversion): render thread ~2.7 ms a frame lighter, but the game ~1.7 fps slower (the workers write the output twice).
+  Off by default (Z8).
+- **The main thread's profile** (Z9): no single dominant function; the largest share (~14 %) is a gather loop waiting on
+  memory, which a hand-written native with prefetching had not sped up before (2026-11-24). The CPU is at ~340 % of 400 %
+  in that fight.
+- **Core layout and priority** (Z10-Z12): the main thread alone on core 0 with the other guest threads on cores 1-2 is
+  clearly worse (55.5 against 59.7 fps); pinned to core 0 with the others on cores 0-2 it is the same as before; raised
+  to priority 0x30 it is no better (after a fix: `tekken_frame_chain_priority` had been setting it back to 0x3A).
+  `banjo_renut_core_layout`, `tekken_core_layout_others_mask` and `asura_guest_main_priority_30` stay off.
+
+In the heaviest fight (Cemetery) the game holds about 59.5-59.7 fps on average in handheld at stock clocks, with 1 % lows
+around 35-37 fps (Z10, Z12).
+
+## 2026-12-14: base ports 737-773, player name, icon
+
+- **Base sync to port 773** (base commit 67a15767) with `tools/ult_port_sync.py`; the row and the hand-resolved
+  conflicts are in [ultimate-sync.md](ultimate-sync.md). The base's Katamari-only predictor rules
+  (`prefetch_ahead.txt`, `silent_stores.txt`) were not taken, so Tekken has no memory-predictor rules. The NRO's
+  version is 2.0.0.
+- **`RENUT_HOT_DATA` with a space in the build path:** the link step rewrote `switch.specs` with
+  `-T <absolute path>/switch-hot.ld`, which `ld` split at the space in `Tekken 6` (`syntax error` in the linker
+  script). The specs now name the script relatively (`-T switch-hot.ld`, `app/CMakeLists.txt`).
+  `tools/pgo_profile_check.py` had the same problem with the quoted `-fprofile-prefix-path` and reported every source
+  as having no profile; it now reads the quoted flag. On the optimised build trained on the V2 session it reports no
+  function missing from the profile.
+- **Player name.** Every player was "User". `app/src/tekken_player_name.cpp` (called in `OnPreSetup`) sets the
+  `player_name` cvar, which the profile reads as its gamertag: the toml's `player_name` if not empty, else the first
+  line of `player_name.txt` beside the NRO, else (Switch, first start) the console keyboard, then saved to
+  `player_name.txt`; cancelled or no keyboard falls back to the account nickname or "User". The name is trimmed and cut
+  at 15 UTF-16 units. The profile's save folder no longer depends on the name (`UserProfile::storage_name()` is always
+  "User"), so existing saves stay where they are. Console (V2 training build): the keyboard showed at the first start,
+  the typed name was accepted and written to `player_name.txt`. The account nickname used to prefill the keyboard came
+  back empty when the game was started from a forwarder; it now falls back to the console's first user (not yet
+  checked on the console).
+- **NRO icon:** `tools/switch/icon/tekken6_icon.jpg` (256x256, not in the repository) replaced.
+- **PGO on port 773:** profile trained on one console session (V2, about 70 minutes, varied play), merged into
+  `pgo-inplace/`. Optimised NRO (V3), Cemetery practice, handheld, stock clocks, shaders already cached, fight windows of
+  10 s: 59.80 fps mean, 59.99 median, 1 % low median 40.3 fps. The same scene before the sync: Z12 C 59.43 / 59.85 /
+  40.1, Z10 A 59.70 / 59.92 / 42.2. A first session over new scenes stutters while their shaders are compiled
+  (V3's first run: 53 compiles, 12 draws waited 4.1 s in all); the second visit reads them from `deko3d_shaders.bin`.
+
+## 2026-12-15: the 2.0 installer and the release test
+
+- **Installer rebuilt for 2.0** (`tekken6-nx-installer`, branch `v2`): the translator and uam in WebAssembly rebuilt
+  from this tree (Emscripten 6.0.11), the shader passes synced (`tools/sync_from_base.py`, with
+  `twinsel_shaders.txt` and `glsl_pass_exclude.txt` now in the page's list), the GLSL package tag `renut7-ultglsl1`.
+  The native translator sets `recompiler.userClipPlane = true`, so every vertex shader writes `gl_ClipDistance`; the
+  page's front end did not, and now does (checked: all 66 of the page's vertex shaders and all 1,030 native ones write
+  it). uam compiling the page's GLSL against the native GLSL: +0.1 % instructions, the same registers (the page's DXC is
+  a newer version, as in 1.x).
+- **The DKSH cache tag.** The first 2.0 test package (V4, release NRO and the page's files) ran Cemetery at 48-52 fps
+  with about 20 ms of GPU a frame, against 59.8 fps and 13.7 ms on the PGO build with its own cache (V3). Its log:
+  `DKSH cache ... another compiler's or unreadable; starting it over`. The page wrote 1.x's tag (`uam110-sw8-bnx4`,
+  `lib/variants.js`); this tree's is `uam110-sw8-bnx7` (uam patches 9, 10 and 14). With the cache dropped, every
+  specialised pipeline drew with its generic variant while the background compiler (at most 10 % of a core) remade
+  them: 463,163 draws with a generic variant in one short session (the third of three), 4 variants finished in the background. Fixed in
+  the page; its `tools/make_release.py` now checks both tags against `banjo_renut_deko3d.cpp`. The page's uam gives the
+  same DKSH as the native one byte for byte (41 shaders sampled), so the tag was the only difference.
+- **The pipeline list** for the release now comes from the console sessions on 2.0 builds (version 9; 1.x's list is
+  version 4): 36,682 pipelines, 6,366 stage variants; the page makes 13,045 variants from them.
+- **Release test (V5)**, the zip's files on the SD card, the toml only `log_level = "info"`: the cache read with 13,174
+  variants, 1 shader compiled on the console in 3 minutes of Cemetery practice, 783 draws with a generic variant, fights
+  at 59.8-60.0 fps over 10 s spans with 1 % lows of 39-48 fps, GPU 12.8-14.1 ms a frame. The spans at 57-58 fps with one
+  frame of about 240 ms are the rounds' transitions and loads, as in V3.
+- **The FPS counter and logs in the test packages** came from the test `tekken6.toml` left on the SD card
+  (`banjo_show_fps = true`, `log_level = "info"`, Z10's core layout); the NRO's built-in settings have both off.
+- **The NRO's file name** stays `tekken6-nx.nro` (the installer's `game.json`); the test packages had used `renut.nro`,
+  the build's own name, for the test forwarder.

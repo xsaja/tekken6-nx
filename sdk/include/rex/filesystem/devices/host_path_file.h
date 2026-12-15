@@ -74,6 +74,10 @@ struct StatsRanges {
   bool no_memory = false;
 };
 StatsRanges ReadStatsRanges();
+// sasrt-nx (2026-11-09, the user: "more memory improvements"): the range cache's least recently used entries dropped
+// until it holds no more than keep_bytes (0: all); the bytes freed. The title's memory governor calls it while the heap
+// is short (the cache is up to masseffect_io_ranges_mb of heap: 64 MB). A dropped range is read from the SD again.
+uint64_t TrimRangeCache(uint64_t keep_bytes);
 
 class HostPathFile : public File {
  public:
@@ -92,8 +96,8 @@ class HostPathFile : public File {
   X_STATUS Rename(const std::filesystem::path& file_path) override;
 
  private:
-  // tekken6-recomp: the root handle of a device with EnableRootSectorProbe is a virtual raw volume whose only
-  // content is the Josh sector at 0x800. Writes stay in memory so the boot's read/modify/write sees its own data.
+  // tekken6-nx: the root handle of a device with EnableRootSectorProbe is a virtual raw volume whose only content is
+  // the Josh sector at 0x800. Writes stay in memory so the boot's read/modify/write sees its own data.
   static constexpr size_t kJoshOffset = 0x800;
   static constexpr size_t kJoshSize = 0x400;
   bool root_sector_probe_ = false;

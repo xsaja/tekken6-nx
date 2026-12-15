@@ -1,1 +1,1 @@
-# tekken6-nx: none yet
+# tekken6-nx: indirect call promotions (tools/indirect_promotions.py --census): empty until Tekken 6's own census.

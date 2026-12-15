@@ -2,7 +2,9 @@
 
 **Tekken 6** (Xbox 360) on the Nintendo Switch, as native homebrew. The game's code is statically recompiled with
 [ReXGlue](https://github.com/rexglue/rexglue-sdk) and compiled for the Switch, and its Direct3D calls are drawn directly
-on the Switch GPU's own API, deko3d, by [reNut](https://github.com/masterspike52/reNut)'s Direct3D-level renderer.
+on the Switch GPU's own API, deko3d, by [reNut](https://github.com/masterspike52/reNut)'s Direct3D-level renderer. Since version 2.0 the port is built on
+[renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base), which gathers the fixes and
+optimisations of the other Switch ports in one place.
 
 > [!IMPORTANT]
 > This repository and its releases contain **no game data**. You need your own copy of the Xbox 360 disc:
@@ -42,11 +44,14 @@ and the list of what it drew, so later sessions prepare it ahead).
 
 ## Controls
 
-By default the face buttons work **by position, as on the Xbox 360 pad**: the bottom button is the Xbox's A, the right
-one the Xbox's B, and so on. ZR / ZL are RT / LT, R / L are RB / LB, + is Start and − is Back.
+By default the face buttons work **by letter, as on the Switch**: A is A, B is B, and so on. ZR / ZL are RT / LT,
+R / L are RB / LB, + is Start and − is Back. To use them **by position, as on the Xbox 360 pad** instead, set
+`input_xbox_layout = true` (or use the game menu). Each player's buttons can be remapped in `tekken6.toml`
+(`[input_p1]`, `[input_p2]`).
 
-To use the buttons by letter instead, set `input_xbox_layout = false` in `tekken6.toml`. Each player's buttons can be
-remapped there (`[input_p1]`, `[input_p2]`).
+**L3 + R3** opens the port's game menu: resolution, glare, button layout, the menu buttons and the system's controller
+screen (Controllers). In handheld mode the console's own Joy-Cons are player 1. Two players can each use one Joy-Con
+held sideways.
 
 ## Settings
 
@@ -58,20 +63,24 @@ game writes the default one again at the next start.
 | `frame_cap` | Frame rate cap: `"Off"` (the game's own, default) or `"30"` |
 | `user_language` | The game's language. By default the console's; `1` English, `2` Japanese, `3` German, `4` French, `5` Spanish, `6` Italian, `7` Korean, `12` Russian |
 | `tekken_blur_always` | Motion blur. `false` (default) keeps the game's own rule, which draws it only when it thinks it has time to spare (on the Switch, now and then). `true` draws it whenever it is on in the game's options: about 3 ms a frame |
-| `input_xbox_layout` | Face buttons by position (`true`, default) or by letter (`false`) |
+| `input_xbox_layout` | Face buttons by letter (`false`, default) or by position, as on the Xbox 360 pad (`true`) |
+| `banjo_renut_render_height_docked` | Docked: the height of the 3D image. `720` (default) is the game's own 1024x576 scaled; up to `1080` is sharper but heavier |
+| `tekken_glare_scale` | The glare on bright stages: `1` (the game's), `0.5`, `0` (none, default) |
 | `[input_p1]`, `[input_p2]` | Each player's buttons: for every Xbox button, the Switch buttons that press it, e.g. `a = "B, ZR"` |
 
 ## Known issues
 
 - **Character select with 2D portraits only** (no 3D stage or models): this comes from a setting stored in some save
   files, not from the port. See [docs/tekken6-notes.md](docs/tekken6-notes.md#character-select-in-2d).
-- **Frame rate:** menus and the lighter stages hold 60 fps at the console's stock clocks; the heaviest fights run in the
-  mid 50s. See [Performance](#performance).
+- **Frame rate:** menus and most stages hold 60 fps at the console's stock clocks; in the heaviest fights (Cemetery) the
+  average is about 59.5 fps with occasional dips. See [Performance](#performance).
 
 ## Performance
 
 The port runs at the console's stock clocks on four cores. The game draws its 3D image at its own 1024x576, as on the
-Xbox 360, in handheld and docked, scaled to the screen. The release NRO is built with link-time optimisation and PGO from console sessions. In the heaviest fights the frame is limited by the
+Xbox 360, in handheld and docked, scaled to the screen (docked, the HUD and text are drawn at 1080). Docked, the 3D image
+can be raised up to 1920x1080 from the game menu, but in console tests even with the CPU overclocked to the maximum 1080
+did not hold a steady 60 fps (900 at most came close), so 720 is recommended. The release NRO is built with link-time optimisation and PGO from console sessions. In the heaviest fights the frame is limited by the
 game's main thread and by the jobs it waits for (character skinning above all), not by the GPU. Every optimisation was
 checked against the original functions, call by call: the measurements are in [docs/switch-port-log.md](docs/switch-port-log.md).
 
@@ -101,6 +110,8 @@ checked against the original functions, call by call: the measurements are in [d
 | [docs/reference/building.md](docs/reference/building.md) | How to build the PC test build and the Switch NRO |
 | [docs/reference/optimising-functions.md](docs/reference/optimising-functions.md) | How the game's functions are made faster: machine copies, hand-written natives from console profiles |
 | [docs/reference/codegen-crash-fixes.md](docs/reference/codegen-crash-fixes.md) | The code generation crashes found and how each was fixed |
+| [docs/ultimate-rebase-plan.md](docs/ultimate-rebase-plan.md) | Version 2.0's move onto renut_nx_ultimate_base: every graft, its checks and the console tests |
+| [docs/ultimate-rebase-inventory.md](docs/ultimate-rebase-inventory.md), [docs/ultimate-sync.md](docs/ultimate-sync.md) | What of the port went where in the rebase, and how to keep in step with the base |
 | [docs/plan.md](docs/plan.md), [docs/progress.md](docs/progress.md) | The port's phases and its early progress |
 
 ## Credits

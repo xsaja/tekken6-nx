@@ -189,52 +189,9 @@ void Bucle(Capturador capturar, int cada_s, int maximo) {
   }
 }
 
-// tekken6-nx (2026-11-16, input_capture_hold_minus): a PNG for each capture request (MINUS held on the Switch), named
-// by the request so it pairs with the log's "[capture] request N" and its [drawlog] lines.
-#if defined(__SWITCH__)
-extern "C" unsigned RexSwitchCaptureRequests(void);
-extern "C" bool RexSwitchCaptureHoldOn(void);
-#endif
-void Demanda(Capturador capturar) {
-#if defined(__SWITCH__)
-  const std::filesystem::path carpeta = rex::filesystem::GetExecutableFolder() / "capturas";
-  unsigned vistos = RexSwitchCaptureRequests();
-  for (;;) {
-    {
-      std::unique_lock<std::mutex> cerrojo(g_mutex);
-      if (g_cv.wait_for(cerrojo, std::chrono::milliseconds(50), [] { return g_parar; })) return;
-    }
-    const unsigned n = RexSwitchCaptureRequests();
-    if (n == vistos) continue;
-    vistos = n;
-    rex::ui::RawImage imagen;
-    if (!capturar(imagen) || !imagen.width || !imagen.height) {
-      REXLOG_WARN("[capture] request {}: no game image to save", n);
-      continue;
-    }
-    std::error_code ec;
-    std::filesystem::create_directories(carpeta, ec);
-    char nombre[64];
-    std::snprintf(nombre, sizeof(nombre), "captura_menos_%03u.png", n);
-    const std::filesystem::path ruta = carpeta / nombre;
-    const std::vector<uint8_t> png = CodificarPng(imagen);
-    std::ofstream fichero(ruta, std::ios::binary);
-    fichero.write(reinterpret_cast<const char*>(png.data()), std::streamsize(png.size()));
-    if (!fichero) {
-      REXLOG_WARN("[capture] request {}: could not write {}", n, ruta.string());
-      continue;
-    }
-    REXLOG_INFO("[capture] request {}: {} ({}x{})", n, ruta.string(), imagen.width, imagen.height);
-  }
-#else
-  (void)capturar;
-#endif
-}
-
 }  // namespace
 
 std::thread g_hilo_video;
-std::thread g_hilo_demanda;
 
 void Video(Capturador capturar, int desde_s, int fotogramas) {
   {
@@ -375,16 +332,6 @@ void Arrancar(std::function<rex::ui::Presenter*()> obtener_presentador) {
 }
 
 void Arrancar(Capturador capturar) {
-#if defined(__SWITCH__)
-  if (RexSwitchCaptureHoldOn() && !g_hilo_demanda.joinable()) {
-    {
-      std::lock_guard<std::mutex> cerrojo(g_mutex);
-      g_parar = false;
-    }
-    g_hilo_demanda = std::thread(Demanda, capturar);
-    REXLOG_INFO("[capture] hold MINUS for 0.7 s: the draw log of two frames and a PNG in capturas/");
-  }
-#endif
   if (REXCVAR_GET(banjo_record_s) > 0 && !g_hilo_grabacion.joinable()) {
     {
       std::lock_guard<std::mutex> cerrojo(g_mutex);
@@ -425,9 +372,6 @@ void Parar() {
   }
   if (g_hilo_video.joinable()) {
     g_hilo_video.join();
-  }
-  if (g_hilo_demanda.joinable()) {
-    g_hilo_demanda.join();
   }
   if (g_hilo_grabacion.joinable()) {
     g_hilo_grabacion.join();

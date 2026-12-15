@@ -14,12 +14,6 @@ Writes into app/out/renut_switch_release/:
 Every one of Beautiful Katamari's 195 shaders is a container stored in its files (111 in default.xex, 84 in the models
 of d02-d05.dat), so no GLSL package is built into the NRO: app/cmake/banjo_renut_gpu.cmake
 (BANJO_RENUT_RELEASE_SHADERS) builds with these files.
-
-tekken6-nx (2026-11-27): --keep <list> builds the shaders it names into the NRO (deko3d_glsl_switch.cpp, the build's own
-package), the ones the installer cannot make: Tekken's 964 vertex shaders of DATA301's first entry, which a second
-coder of the game's own packs (tools/tekken_shader_records.py writes the list, out/release/records_missing.txt, names
-as {vs|ps}_<xxh3>.bin). The renderer reads the installer's package first and this one for what it lacks
-(banjo_renut_deko3d.cpp CreateGameShader; shader_library.cpp merges the two tables).
 """
 import argparse
 import os
@@ -29,6 +23,8 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# gears-nx (2026-11-27): -P (no script folder on sys.path) is Python 3.11's; this PC has 3.10
+SAFE_PATH = ['-P'] if sys.version_info >= (3, 11) else []
 
 
 def package(glsl_dir, names, out_dir):
@@ -39,7 +35,7 @@ def package(glsl_dir, names, out_dir):
     os.makedirs(src)
     for n in names:
         shutil.copyfile(os.path.join(glsl_dir, n), os.path.join(src, n))
-    subprocess.run([sys.executable, '-P', os.path.join(ROOT, 'tools', 'deko3d_shader_package.py'), '--glsl', src,
+    subprocess.run([sys.executable, *SAFE_PATH, os.path.join(ROOT, 'tools', 'deko3d_shader_package.py'), '--glsl', src,
                     '--out', out_dir], check=True)
     shutil.rmtree(src)
 
@@ -71,7 +67,10 @@ def main():
     ap.add_argument('--glsl', default=os.path.join(ROOT, 'out', 'deko3d_shaders', 'glsl_opt'))
     ap.add_argument('--cache', default=os.path.join(ROOT, 'app', 'out', 'renut_switch', 'shader_cache_switch.cpp'))
     ap.add_argument('--out', default=os.path.join(ROOT, 'app', 'out', 'renut_switch_release'))
-    ap.add_argument('--keep', help='a list of the shaders built into the NRO ({vs|ps}_<xxh3>.bin, one a line)')
+    # ssasr-nx (2026-11-25): the shaders the game compiles at run time (in no game file, so the installer cannot make
+    # them): a JSON file whose "nro_shaders" lists them by name (tools/ssasr_shader_records.py). They are built into the
+    # NRO as a raw package (no dictionary: the installer's page reads them out of the NRO for their variants).
+    ap.add_argument('--keep', default='', help='records JSON with "nro_shaders", or a .txt list of {vs|ps}_<xxh3>.bin (built into the NRO)')
     a = ap.parse_args()
     names = sorted(f for f in os.listdir(a.glsl) if re.fullmatch(r'(vs|ps)_[0-9A-F]{16}\.glsl', f))
     if not names:
@@ -79,29 +78,37 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     package(a.glsl, names, os.path.join(a.out, 'sd'))
     os.remove(os.path.join(a.out, 'sd', 'deko3d_glsl_switch.cpp'))  # the installer's file is never built in
-    builtin = os.path.join(a.out, 'deko3d_glsl_switch.cpp')
-    if os.path.exists(builtin):
-        os.remove(builtin)
-    kept = []
+    built_in = os.path.join(a.out, 'deko3d_glsl_switch.cpp')
+    if os.path.exists(built_in):
+        os.remove(built_in)
     if a.keep:
-        by_lower = {n.lower(): n for n in names}
-        for line in open(a.keep, encoding='utf-8'):
-            line = line.strip()
-            if not line:
-                continue
-            glsl = by_lower.get(os.path.splitext(line)[0].lower() + '.glsl')
-            if not glsl:
-                sys.exit(f'renut_release_shaders: {line} (--keep) has no GLSL in {a.glsl}')
-            kept.append(glsl)
-        # its own folder: deko3d_glsl_switch.cpp's .incbin names keep/deko3d_glsl.bin, which stays
-        work = os.path.join(a.out, 'keep')
-        shutil.rmtree(work, ignore_errors=True)
-        package(a.glsl, sorted(set(kept)), work)
-        os.replace(os.path.join(work, 'deko3d_glsl_switch.cpp'), builtin)
+        import json
+        if a.keep.lower().endswith('.txt'):
+            # tekken6-nx (2026-11-27): a plain list, one {vs|ps}_<xxh3>.bin a line (tools/tekken_shader_records.py's
+            # out/release/records_missing.txt: the 964 vertex shaders of DATA301's first entry, which a second coder
+            # of the game's own packs and the installer cannot read)
+            keep = sorted({os.path.splitext(l.strip())[0].lower() for l in open(a.keep, encoding='utf-8') if l.strip()})
+        else:
+            lists = json.load(open(a.keep, encoding='utf-8')).get('nro_shaders') or {}
+            keep = sorted({n.lower() for v in lists.values() for n in v})
+        by_lower = {n[:-5].lower(): n for n in names}
+        missing = [k for k in keep if k not in by_lower]
+        if missing:
+            sys.exit(f'renut_release_shaders: --keep names shaders with no GLSL: {missing[:5]}')
+        src = os.path.join(a.out, 'keep_glsl')
+        shutil.rmtree(src, ignore_errors=True)
+        os.makedirs(src)
+        for k in keep:
+            shutil.copyfile(os.path.join(a.glsl, by_lower[k]), os.path.join(src, by_lower[k]))
+        # written into the release folder itself: its deko3d_glsl_switch.cpp .incbins the deko3d_glsl.bin beside it
+        subprocess.run([sys.executable, *SAFE_PATH, os.path.join(ROOT, 'tools', 'deko3d_shader_package.py'), '--glsl', src,
+                        '--out', a.out, '--raw'], check=True)
+        shutil.rmtree(src)
+        print(f'renut_release_shaders: {len(keep)} shaders the game makes at run time built into the NRO')
     text = open(a.cache, encoding='utf-8').read()
     with open(os.path.join(a.out, 'shader_cache_switch.cpp'), 'w', encoding='utf-8', newline='\n') as f:
         f.write(strip_spirv(text))
-    print(f'renut_release_shaders: {len(set(kept))} shaders built in, beside the NRO {len(names)} game shaders -> {a.out}')
+    print(f'renut_release_shaders: no shader built in, beside the NRO {len(names)} game shaders -> {a.out}')
 
 
 if __name__ == '__main__':

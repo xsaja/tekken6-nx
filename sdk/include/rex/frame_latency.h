@@ -1,5 +1,5 @@
 /**
- * Frame latency probe (banjo-nx 2026-10-19, from futari-nx's sdk/include/rex/frame_latency.h, own port):
+ * Frame latency probe (banjo-nx 2026-10-19, from futari-nx's sdk/include/rex/frame_latency.h, the user's own port):
  * how long a frame takes from the moment the game reads its controller to the moment it is presented. Three moments
  * per frame, all on one steady clock:
  *

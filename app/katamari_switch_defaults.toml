@@ -1,4 +1,4 @@
-# Beautiful Katamari for the Switch: the fixed settings, compiled into the NRO (app/CMakeLists.txt, src/renut_app.h
+# Tekken 6 for the Switch (tekken6-nx, on the ultimate base): the fixed settings, compiled into the NRO (app/CMakeLists.txt, src/renut_app.h
 # BuiltInConfig) and applied before the SD card's katamari.toml, which holds the player's options
 # (app/katamari_switch.toml). Made from dist/switch/katamari-nx/configs/renut_pgo.toml (the settings the released PGO
 # profile was taken with): no log, no profilers, no diagnostics; rex_crash.log and rex_stderr.log stay.
@@ -8,9 +8,13 @@ gpu_allow_invalid_fetch_constants = true
 readback_memexport = false
 readback_memexport_fast = false
 disable_msaa = false
+# tekken6-nx: msaa_level stays the base's (1); Katamari's 4x MSAA line is not Tekken's.
 banjo_shader_misses = ""
 log_level = "off"
-log_file_writer = false
+# tekken6-nx (2026-12-12, the console's pacing): with a log on (a test), its file is written by a thread of its own.
+# Off (katamari-nx's skeleton), the game thread wrote its 10 s report to the SD itself: 41-162 ms (median 57) every
+# 10 s, the slowest frame of every window. No log (the default): no writer thread.
+log_file_writer = true
 switch_software_keyboard = true
 banjo_show_profiler = false
 banjo_show_fps = false
@@ -179,11 +183,20 @@ banjo_deko3d_light_branch = false
 banjo_deko3d_skin_once = true
 banjo_deko3d_eager_kicks = true
 banjo_renut_smaa = true
+tekken_glare_scale = 0.0
+# tekken6-nx (2026-12-12): the game menu on L3 + R3 (both sticks pressed in); L+R+ZR no longer opens the
+# controller screen (a player's L / R / ZL / ZR combos opened it mid-fight; the menu's Controllers row opens it); in
+# handheld mode the console's own Joy-Cons are player 1 (after undocking, the TV's pad kept player 1); the Switch button
+# layout (by letter) by default.
+input_menu_combo = "LSTICK+RSTICK"
+input_lr_zr_controllers = false
+input_handheld_player_one = true
+input_xbox_layout = false
 banjo_renut_fur_shells_percent = 75
 banjo_renut_portrait_fur_shells_percent = 50
 banjo_renut_portrait_msaa_samples = 2
 banjo_renut_render_height_handheld = 720
-banjo_renut_render_height_docked = 1080
+banjo_renut_render_height_docked = 720  # tekken6-nx (2026-12-07): docked 3D at the game's 1024x576
 banjo_renut_display_height_docked = 1080
 banjo_renut_upscale_filter = 0
 banjo_renut_host_mips = false
@@ -209,12 +222,12 @@ banjo_renut_dynamic_docked_high = 1080
 banjo_renut_dynamic_steps = 4
 banjo_renut_dynamic_gpu_ms = 34.5
 banjo_renut_dynamic_up_s = 1.0
-banjo_system_core = 2  # 2026-11-15: four cores, game threads on core 3 too (console: light stages 50 -> 54-59 fps)
+banjo_system_core = 2  # tekken6-nx (2026-11-15): four cores, game threads on core 3 too (console: light stages 50 -> 54-59 fps)
 banjo_system_core_compiles = false
-banjo_system_core_uam = true
-banjo_system_core_xma = true
+banjo_system_core_uam = true  # tekken6-nx: as release 1.0.1
+banjo_system_core_xma = true  # tekken6-nx: as release 1.0.1
 banjo_system_core_mixer_priority = 45
-banjo_forwarder_program_id = "auto"  # any forwarder (not a retail title id) gets the four-core NPDM
+banjo_forwarder_program_id = "auto"  # tekken6-nx: any forwarder (not a retail title id) gets the four-core NPDM
 banjo_renut_host_packets = false
 banjo_renut_literals_resident = true
 banjo_renut_replay_lookahead = false
@@ -231,26 +244,35 @@ katamari_hand_matrix_multiply = true
 katamari_hand_matrix_translation = true
 katamari_hand_sphere_box = false
 banjo_xma_frame_cache = false
-# tekken6-nx (2026-11-23): the render-thread round's winners, measured on the console with the rain latch in place
-# (docs/switch-port-log.md): native rain/snow particle updates (+4.7 / +5.3 fps), the 32-page NEON PagesClean
-# scan and grouped snapshot-delta compares. 28 min of Arcade and story mode on 2026-11-22 ran clean with all three.
+# tekken6-nx (2026-11-23, console): native rain/snow particle updates (+4.7 / +5.3 fps in those stages).
 tekken_native_particles = true
+# tekken6-nx (2026-11-23): the 32-page NEON PagesClean scan from the render-thread round (28 min of Arcade and story mode
+# on 2026-11-22 ran clean with it). Its grouped snapshot-delta compares are this base's banjo_renut_delta_masks (on).
 tekken_pages_clean_neon32 = true
-tekken_snapshot_delta_grouped = true
-# tekken6-nx (2026-11-23): word-copy vertex streams keep the guest's layout and stride, one bulk swap each (console,
-# Cemetery, three fights: queued conversion 4.9 -> 2.75 ms/frame, render busy ~14.5 ms; visuals checked by hand).
-tekken_vertex_raw_layout = true
-# tekken6-nx (2026-11-23): the main thread and the skinning workers that release the semaphore it waits for every frame
-# (S:F8000080) one notch above the other guest threads (main's wait 3.0 -> 1.3 ms a Cemetery frame), and the upload
-# ring's cleaner above the game threads (the render thread's wait for it 2.9 -> 0.55 ms). Console: Cemetery fights
-# 52.4-53.5 / 53.4-55 / 50.2-51.6 -> 53.3-54.8 / 54.7-55.8 / 51.3-53.7 fps, no stalls.
-tekken_frame_chain_priority = 58
-tekken_ring_cleaner_priority = 45
-# tekken6-nx (2026-11-24): the skinning job queue's critical section spins before the host waiter (tekken_cs_trace:
-# ~150 takes a frame, ~10 us holds, ~0.15 ms a sleeping wait). Console, Cemetery: the main thread's wait on it
-# 0.8-1.3 -> ~0.3 ms a frame; fights 54.9-56.1 / 57.1-57.7 / 53.5-55.3 fps with the frame chain on.
+# tekken6-nx (2026-11-24): the skinning job queue's critical section spins before the host waiter (~150 takes a frame,
+# ~10 us holds, ~0.15 ms a sleeping wait). Console, Cemetery: the main thread's wait on it 0.8-1.3 -> ~0.3 ms a frame
+# (measured with the frame-chain priorities below).
 tekken_cs_spin = "829CA098:1024"
+# tekken6-nx (2026-11-23): the main thread and the skinning workers that release the semaphore it waits for every frame
+# (S:F8000080) one notch above the other guest threads (main's wait 3.0 -> 1.3 ms a Cemetery frame). Console: Cemetery
+# fights 52.4-53.5 / 53.4-55 / 50.2-51.6 -> 53.3-54.8 / 54.7-55.8 / 51.3-53.7 fps, no stalls. (Its ring cleaner at 45:
+# the base's blur_renut_ring_cleaner_priority, 0x2D, already.)
+tekken_frame_chain_priority = 58
 # tekken6-nx (2026-11-24): guest threads the game raises above normal (its sound threads among them) above the raised
 # frame chain; without it the frame-chain priorities starved the game's audio (console: ~200 mixer requests without
 # data every 10 s in a Cemetery fight, heard as distortion; with it 0 in a whole fight).
 tekken_guest_priority_raise = 57
+# tekken6-nx (2026-11-23): word-copy vertex streams keep the guest's layout and stride, one bulk swap each (console,
+# Cemetery, three fights: queued conversion 4.9 -> 2.75 ms/frame, render busy ~14.5 ms; visuals checked by hand).
+tekken_vertex_raw_layout = true
+# tekken6-nx (Phase 2): an unpinned guest thread made by a guest thread stays on its creator's hardware thread, as on the
+# console (the port did this always; every console measurement of its priorities and core layout was made with it).
+mw3_thread_cpu_inherit = true
+# tekken6-nx (2026-11-09 / 11-21, the rain-stage freeze): PulseEvent as Windows does it (the base's port 404 of
+# tekken6-nx's fix, its address-wait form) and the RainCondvar pulse latch on top (thread_pulse_latch_names, default
+# "RainCondvar"); tekken6-nx proved the rain stages on the console with both.
+thread_event_pulse_exact = true
+# tekken6-nx (2026-11-21, console A/B done there): the mutant CAS acquire and the semaphore address wait, both on in
+# tekken6-nx's releases (the base keeps them off until a console A/B).
+thread_mutant_acquire_fast = true
+thread_semaphore_address_wait = true

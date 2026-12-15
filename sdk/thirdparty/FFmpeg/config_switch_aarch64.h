@@ -14,7 +14,22 @@
 #define HAVE_MMAP 0
 #undef HAVE_SYSCONF
 #define HAVE_SYSCONF 0
-
-/* tekken6-nx (2026-11-15): the WMV3 decoder (the intro movies; app/src/cpu/tekken_wmv3_bench.cpp). Its sources and
- * NEON files are already in sdk/thirdparty/CMakeLists.txt (the fork's Mass Effect addition). */
-#include "config_masseffect_wmv3.h"
+/* hexic2-nx (2026-11-04): WMA v2, the music of both Hexic games (audio/wma_player.cpp). The Linux header has it off, the Windows one on;
+ * its sources are already built, and WMA Pro already selects what it needs (mdct, sinewin, wma_freqs). */
+#undef CONFIG_WMAV2_DECODER
+#define CONFIG_WMAV2_DECODER 1
+/* pgr3-nx (2026-12-01): MP3, Project Gotham Racing 3's front-end music in title playlists (audio/wma_player.cpp's
+ * PlayMpegAudio). On in the Windows header; the MPEG audio sources are already built (sdk/thirdparty/CMakeLists.txt),
+ * and ffmpeg-overlay's codec and parser lists name these decoders and the parser under their flags. */
+#undef CONFIG_MPEGAUDIO
+#define CONFIG_MPEGAUDIO 1
+#undef CONFIG_MPEGAUDIODSP
+#define CONFIG_MPEGAUDIODSP 1
+#undef CONFIG_MPEGAUDIOHEADER
+#define CONFIG_MPEGAUDIOHEADER 1
+#undef CONFIG_MP3FLOAT_DECODER
+#define CONFIG_MP3FLOAT_DECODER 1
+#undef CONFIG_MP3_DECODER
+#define CONFIG_MP3_DECODER 1
+#undef CONFIG_MPEGAUDIO_PARSER
+#define CONFIG_MPEGAUDIO_PARSER 1

@@ -4,11 +4,14 @@
 
 #include <rex/cvar.h>
 #include <rex/platform.h>
+#include <rex/system/wait_registry.h>  // port 592: g_objects_on
 
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <mutex>
+
+#include "renut_engine/perf/frame_stats.h"  // port 53: the limiter's sleep is a game-thread wait
 
 #if REX_PLATFORM_SWITCH
 #include <switch.h>
@@ -19,7 +22,7 @@
 
 REXCVAR_DEFINE_BOOL(banjo_show_profiler, false, "Nuts&Bolts/Profiler",
     "Show the CPU/GPU profiler window (Unleashed's F1 profiler; F5 toggles it on PC).");
-// banjo-nx (2026-10-21, on request: off in every config): reNut's FPS counter in the top-left corner (F1 on PC).
+// banjo-nx (2026-10-21, the user's request: off in every config): reNut's FPS counter in the top-left corner (F1 on PC).
 REXCVAR_DEFINE_BOOL(banjo_show_fps, true, "Nuts&Bolts/Profiler",
     "Show reNut's FPS counter (frames per second, CPU and GPU ms) in the top-left corner (F1 toggles it on PC). Read "
     "at start.");
@@ -36,6 +39,25 @@ REXCVAR_DEFINE_INT32(banjo_stall_watch_seconds, 1, "Nuts&Bolts/Profiler",
     "[Switch] Stall watchdog: after this many seconds without a game frame, write what every thread is doing to "
     "logs/rex/banjo_profiler.log, and count frames over 100 ms (0 = off).")
     .range(0, 60)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// blur-nx (2026-11-14, the boot black screen; profiler/switch_stall_watch.h).
+// Port 592 (Theft4-NX U45, ffaa3ac): rex/system/wait_registry.h g_objects_on.
+REXCVAR_DEFINE_BOOL(banjo_stall_watch_critsec_owner, true, "Nuts&Bolts/Profiler",
+    "[Switch] With banjo_stall_watch_waits: a dump shows, for a wait on an event inside a guest critical section "
+    "(RtlEnterCriticalSection's slow path), the section's lock count, recursion and owner by thread name (each blocking "
+    "wait also notes its object's address and the thread's KTHREAD).")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_stall_watch_waits, true, "Nuts&Bolts/Profiler",
+    "[Switch] With the stall watchdog: each dump lists the guest threads blocked in a wait, on what and for how long, "
+    "and whether that object was set after the wait began (each blocking wait and each set or release is noted).")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// renut-ultimate (2026-11-17, port 153): 0 in the base (Blur: 30). A race or a level can go 30 s without a file read,
+// and each dump pauses every game thread in turn and writes to the SD card: a diagnostic for a boot that hangs while
+// frames still come, set in the toml of the game being looked at.
+REXCVAR_DEFINE_INT32(banjo_stall_watch_quiet_seconds, 0, "Nuts&Bolts/Profiler",
+    "[Switch] With the stall watchdog: dump when no file has been read for this many seconds, even while frames still "
+    "come (two dumps at most until reads resume; 0 = off). A file named stall_dump in logs/rex/ also dumps (on demand).")
+    .range(0, 3600)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace banjo::profiler {
@@ -84,7 +106,16 @@ bool HasValue(Series s) { return g_values[static_cast<size_t>(s)].set.load(std::
 
 void RecordTick(double ms) { Store(Series::kTick, ms); }
 void RecordDraw(double ms) { Store(Series::kDraw, ms); }
-void RecordLimiterWait(double ms) { Store(Series::kLimiterWait, ms); }
+// renut-ultimate port 53 (2026-11-09; sasrt-nx found the same in its own pacing): the frame cap's sleep is the game
+// thread waiting, not its work. frame_stats' CPU time (the frame less the game thread's waits) counted it, so in a game
+// with a frame cap the CPU side came out at the whole frame: the FPS overlay's CPU figure, and the budget of
+// sasrt_dynamic_cpu_aware (port 52), which then let dynamic resolution step down only when the GPU took more than a
+// whole frame. Every port's limiter reports its sleep here.
+void RecordLimiterWait(double ms) {
+  Store(Series::kLimiterWait, ms);
+  if (ms > 0.0)
+    renut::frame_stats::OnGameThreadWait(ms, 3);  // blur-nx (2026-11-18): its own source (had been counted a fence)
+}
 void SetGpuFrameMs(double ms) { Store(Series::kGpuFrame, ms); }
 void SetRenderThreadMs(double ms) { Store(Series::kRenderThread, ms); }
 
@@ -97,8 +128,21 @@ void RecordHostPresent() {
   g_lastPresent = now;
 }
 
+// blur-nx (2026-11-18): when a Present hook last gave a boundary (FrameBoundaryAtSwap stands aside for a second).
+static std::atomic<int64_t> g_presentBoundaryNs{0};
+void FrameBoundaryAtSwap() {
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+  const int64_t present = g_presentBoundaryNs.load(std::memory_order_relaxed);
+  if (present != 0 && now - present < 1'000'000'000)
+    return;
+  FrameBoundary();
+  g_presentBoundaryNs.store(0, std::memory_order_relaxed);  // FrameBoundary marked it as a Present's: not one
+}
+
 void FrameBoundary() {
   const auto now = Clock::now();
+  g_presentBoundaryNs.store(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count(),
+                            std::memory_order_relaxed);
   if (g_lastFrame != Clock::time_point{}) {
     Store(Series::kApplication, std::chrono::duration<double, std::milli>(now - g_lastFrame).count());
   }
@@ -141,12 +185,43 @@ std::string ThreadCpuUsage() {
   return out;
 }
 
+// deadpool-nx (v1.0.2, f09e21e7).
+ProcessCpuUsage QueryProcessCpuUsage() {
+  ProcessCpuUsage out;
+#if REX_PLATFORM_SWITCH
+  static std::mutex s_cpu_mutex;
+  static uint64_t s_last_thread_ticks = 0;
+  static uint64_t s_last_wall_ticks = 0;
+  static ProcessCpuUsage s_cached{};
+  std::lock_guard<std::mutex> lock(s_cpu_mutex);
+  const uint64_t wall = armGetSystemTick();
+  const uint64_t freq = armGetSystemTickFreq();
+  if (s_last_wall_ticks == 0 || wall - s_last_wall_ticks >= freq) {
+    const uint64_t ticks = os::switch_cpu_profiler::TotalThreadTicks();
+    if (s_last_wall_ticks != 0 && wall > s_last_wall_ticks && ticks >= s_last_thread_ticks) {
+      const double pct = 100.0 * double(ticks - s_last_thread_ticks) / double(wall - s_last_wall_ticks);
+      s_cached.valid = true;
+      s_cached.pct_one_core = pct;
+      s_cached.pct_four_cores = pct / 4.0;
+    }
+    s_last_thread_ticks = ticks;
+    s_last_wall_ticks = wall;
+  }
+  out = s_cached;
+#endif
+  return out;
+}
+
 void Start() {
 #if REX_PLATFORM_SWITCH
   os::switch_cpu_profiler::SetSlowFrameThreshold(
       static_cast<uint32_t>(REXCVAR_GET(banjo_slow_frame_profile_ms)));
   os::switch_cpu_profiler::Start(REXCVAR_GET(banjo_cpu_profiler));
-  os::switch_stall_watch::Start(static_cast<double>(REXCVAR_GET(banjo_stall_watch_seconds)));
+  rex::system::waitreg::g_objects_on.store(REXCVAR_GET(banjo_stall_watch_critsec_owner),
+                                           std::memory_order_relaxed);  // port 592 (before the waits are noted)
+  os::switch_stall_watch::Start(static_cast<double>(REXCVAR_GET(banjo_stall_watch_seconds)),
+                                static_cast<double>(REXCVAR_GET(banjo_stall_watch_quiet_seconds)),
+                                REXCVAR_GET(banjo_stall_watch_waits));
 #endif
 }
 

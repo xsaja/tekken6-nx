@@ -8,13 +8,30 @@ frame_cap = "Off"
 # 1 English, 2 Japanese, 3 German, 4 French, 5 Spanish, 6 Italian, 7 Korean, 12 Russian.
 # user_language = 1
 
+# Your name in the game (at most 15 characters). Empty: the console's keyboard asks for it at the first start
+# (filled with your Switch user's nickname) and keeps it in player_name.txt next to the NRO; delete that file to be
+# asked again. A name written here wins over both.
+player_name = ""
+
 # Motion blur: false keeps the game's own rule, which draws it only when the game thinks it has time to spare (on the
 # Switch it then shows only now and then, at 60 fps). true draws it whenever it is on in the game's options
 # (about 3 ms a frame: ~50 fps in fights).
 tekken_blur_always = false
 
-# Face buttons by position, as on an Xbox pad (bottom = A). false = by letter.
-input_xbox_layout = true
+# Glare: the soft halo the game adds around bright areas (strongest around light clothes on bright stages such as
+# Mystical Forest). 1 = the game's own, 0.5 = half, 0 = none (default). The game menu changes it at once.
+tekken_glare_scale = 0.0
+
+# Anti-aliasing (SMAA) of the 3D image; the HUD and text are not touched. false = off.
+banjo_renut_smaa = true
+
+# Docked: the height of the 3D image. 720 = the game's own 1024x576 (default, steadier frame rate); 1080 = 1.5x
+# (sharper, heavier on the GPU). The HUD and text are drawn at 1080 either way.
+banjo_renut_render_height_docked = 720
+
+# Face buttons: false = by letter, as printed on the Switch's buttons (default); true = by position, as on an Xbox pad
+# (bottom = A).
+input_xbox_layout = false
 
 # Single Joy-Cons are held sideways, one per player.
 input_joycon_sideways = true

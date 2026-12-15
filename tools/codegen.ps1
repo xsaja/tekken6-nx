@@ -6,13 +6,12 @@ param([string]$Rexglue = "", [string]$Log = "")
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $Rexglue) { $Rexglue = Join-Path $root "sdk\out\win-amd64\rexglue.exe" }
 if (-not $Log) { $Log = Join-Path $root "out\codegen.log" }
-# Resolved before the Push-Location below: a relative -Log is relative to where the script was started.
-$Log = [System.IO.Path]::GetFullPath((Join-Path (Get-Location) $Log))
-New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Log), (Join-Path $root "out") | Out-Null
 $env:REXGLUE_DUMP_IMAGE = Join-Path $root "out\renut_image.bin"
 Push-Location (Join-Path $root "app")
 try {
-    & $Rexglue codegen renut_manifest.toml *> $Log
+    # --ignore-stamp (port 762): without it the generator finds its configuration unchanged and leaves the old files, which
+    # tools/post_codegen.py has been over, where they are.
+    & $Rexglue codegen --ignore-stamp renut_manifest.toml *> $Log
     $code = $LASTEXITCODE
 } finally {
     Pop-Location

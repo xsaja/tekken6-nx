@@ -10,27 +10,27 @@
 
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
-#include "renut_engine/gpu/render/render_census.h"
+#include "renut_engine/gpu/ultimate.h"
 #include "shader_common.h"
+
+#include <rex/cvar.h>
+
+// tekken6-nx (2026-11-23): the console census put ~65,000 of the ~93,000 vertices converted a Cemetery frame (3.6 of
+// 4.9 ms on the render thread) on the skinning jobs' output, stride 64 and 32, converted one attribute at a time into a
+// packed layout, and more than once a frame (each declaration that draws a mesh packs it its own way). With this on, a
+// stream whose elements are all plain word copies keeps the guest's offsets (HostVertexStream::raw); BindStreams then
+// binds it with the guest's stride (deko3d takes a draw's own stride: plume's applyVtxStrides), the conversion is one
+// contiguous word swap (ConvertVertices' bulk path) and the converted stream is shared by every declaration that reads
+// the same range. Console: queued conversion 4.9 -> 2.75 ms a Cemetery frame. The Switch only (the PC's back ends bind
+// the pipeline's strides).
+REXCVAR_DEFINE_BOOL(tekken_vertex_raw_layout, false, "Tekken6/Graphics",
+                    "Word-copy vertex streams keep the guest's offsets and stride: one bulk swap a stream, shared by "
+                    "every declaration that draws it (deko3d only)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
-
-REXCVAR_DEFINE_BOOL(tekken_vertex_copy12, false, "Tekken6/Graphics",
-                    "Batch strided three-word vertex attribute copies")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// tekken6-nx (2026-11-23): the console census (builds/2026-11-23_tekken6_censo_piel) put ~65,000 of the ~93,000
-// vertices converted a Cemetery frame (3.6 of 4.9 ms on the render thread) on the skinning jobs' output, stride 64 and
-// 32, converted one attribute at a time into a packed layout, and more than once a frame (each declaration that draws a
-// mesh packs it its own way). With this on, a stream whose elements are all plain word copies keeps the guest's offsets
-// (HostVertexStream::raw); BindStreams then binds it with the guest's stride (deko3d takes a draw's own stride), the
-// conversion is one contiguous word swap (ConvertVertices' bulk path) and the converted stream is shared by every
-// declaration that reads the same range.
-REXCVAR_DEFINE_BOOL(tekken_vertex_raw_layout, false, "Tekken6/Graphics",
-                    "Word-copy vertex streams keep the guest's offsets and stride: one bulk swap a stream, shared by "
-                    "every declaration that draws it")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace renut::gpu {
 
@@ -583,6 +583,11 @@ const char *UsageSemantic(u8 usage) {
   return usage < std::size(kUsageSemantics) ? kUsageSemantics[usage] : "TEXCOORD";
 }
 
+// deadpool-nx (deadpool_whole_sparse_streams): InputLocation for render/draw.cpp.
+bool VertexInputLocation(u8 usage, u8 usage_index, u32 &location) {
+  return InputLocation(usage, usage_index, location);
+}
+
 HostVertexLayout BuildHostVertexLayout(const GuestVertexElement *elements, u32 count) {
   HostVertexLayout layout;
   for (u32 i = 0; i < count; ++i) {
@@ -618,7 +623,9 @@ HostVertexLayout BuildHostVertexLayout(const GuestVertexElement *elements, u32 c
     if (host.host_format == plume::RenderFormat::UNKNOWN)
       host.swap_halves = false;
     if (host.host_format != plume::RenderFormat::UNKNOWN) {
-      host.conversion = ElementConversion::Copy32;
+      // vivapinata-nx (2026-11-03, distant creatures dark): see FiniteWords.
+      host.conversion = banjo::renut_gpu::VertexFiniteOn() && copy_type.format == k32_Float ? ElementConversion::Copy32Finite
+                                                                                          : ElementConversion::Copy32;
       host.host_size = info.dwords * 4;
       host.components = info.components;
     } else {
@@ -628,6 +635,10 @@ HostVertexLayout BuildHostVertexLayout(const GuestVertexElement *elements, u32 c
       host.components = 4;
     }
     layout.streams[stream].used = true;
+    // deadpool-nx (deadpool_whole_sparse_streams): read by WholeGeometryTry only (not in the layout hash).
+    layout.streams[stream].location_mask |= 1u << host.location;
+    layout.streams[stream].guest_vertex_bytes =
+        std::max(layout.streams[stream].guest_vertex_bytes, host.guest_offset + info.dwords * 4u);
     layout.used_mask |= 1u << stream;  // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_stream_mask)
     layout.streams[stream].elements.push_back(host);
   }
@@ -797,19 +808,6 @@ void CopyWordsLoop(const u8 *src, u32 src_stride, u8 *dst, u32 dst_stride, u32 c
     SwapWordsAs<kEndian>(src, dst, kWords);
 }
 
-// Each lane reads and writes exactly 12 bytes, including the last vertex.
-template <u32 kEndian>
-void CopyThreeWordsBatched(const u8 *src, u32 src_stride, u8 *dst, u32 dst_stride, u32 count) {
-  u32 v = 0;
-  for (; count - v >= 4; v += 4) {
-    for (u32 lane = 0; lane < 4; ++lane)
-      SwapWordsAs<kEndian>(src + size_t(v + lane) * src_stride,
-                           dst + size_t(v + lane) * dst_stride, 3);
-  }
-  for (; v < count; ++v)
-    SwapWordsAs<kEndian>(src + size_t(v) * src_stride, dst + size_t(v) * dst_stride, 3);
-}
-
 template <u32 kEndian>
 void CopyElementWordsAs(const u8 *src, u32 src_stride, u8 *dst, u32 dst_stride, u32 count,
                         u32 words) {
@@ -820,15 +818,9 @@ void CopyElementWordsAs(const u8 *src, u32 src_stride, u8 *dst, u32 dst_stride, 
   case 2:
     CopyWordsLoop<kEndian, 2>(src, src_stride, dst, dst_stride, count);
     break;
-  case 3: {
-    static const bool batched = REXCVAR_GET(tekken_vertex_copy12);
-    if (batched) {
-      CopyThreeWordsBatched<kEndian>(src, src_stride, dst, dst_stride, count);
-      break;
-    }
+  case 3:
     CopyWordsLoop<kEndian, 3>(src, src_stride, dst, dst_stride, count);
     break;
-  }
   case 4:
     CopyWordsLoop<kEndian, 4>(src, src_stride, dst, dst_stride, count);
     break;
@@ -858,6 +850,35 @@ void CopyElementWords(const u8 *src, u32 src_stride, u8 *dst, u32 dst_stride, u3
   }
 }
 
+// vivapinata-nx (2026-11-03, distant creatures dark): Viva Pinata's creature meshes keep a specular power per vertex as a 32-bit
+// float (an element of its own), with +infinity (0x7F800000) on vertices that have no highlight, whose highlight colour is black. On
+// the Xenos 0 times anything is 0, so the pow the pixel shader does, exp2(power * log2(x)) * colour, comes to 0 there. Our shaders
+// follow IEEE rules: infinity times 0 is NaN, and a NaN in the highlight made the pixel's whole colour NaN. The largest finite float
+// gives the same powers without a NaN, and costs one test a vertex for this rare kind of element, on the CPU.
+void FiniteWords(u8 *dst, u32 dst_stride, u32 count) {
+  for (u32 i = 0; i < count; ++i, dst += dst_stride) {
+    u32 word;
+    std::memcpy(&word, dst, 4);
+    if ((word & 0x7F800000u) == 0x7F800000u) {
+      word = (word & 0x80000000u) | 0x7F7FFFFFu;
+      std::memcpy(dst, &word, 4);
+    }
+  }
+}
+
+// renut-ultimate (audit, 2026-11-07): no word FiniteWords would change in one element of 'count' guest vertices (the
+// element's first word at 'src'), read through the stream's endian mode.
+bool ElementAllFinite(const u8 *src, u32 src_stride, u32 count, u32 endian) {
+  u32 found = 0;
+  for (u32 i = 0; i < count; ++i, src += src_stride) {
+    u32 word;
+    std::memcpy(&word, src, 4);
+    word = SwapDword(word, endian);
+    found |= u32((word & 0x7F800000u) == 0x7F800000u);
+  }
+  return !found;
+}
+
 } // namespace
 
 void ConvertVertices(const HostVertexStream &stream, const u8 *guest, u32 guest_stride,
@@ -866,20 +887,60 @@ void ConvertVertices(const HostVertexStream &stream, const u8 *guest, u32 guest_
                   vertex_count, endian, host);
 }
 
-namespace {
-template <bool Census>
-void ConvertVerticesImpl(const HostVertexElement *elements, u32 element_count, u32 host_stride_in, const u8 *guest,
-                         u32 guest_stride, u32 vertex_count, u32 endian, u8 *host) {
-  using namespace render_census;
+void ConvertVertices(const HostVertexElement *elements, u32 element_count, u32 host_stride_in, const u8 *guest,
+                     u32 guest_stride, u32 vertex_count, u32 endian, u8 *host) {
   const std::span<const HostVertexElement> stream_elements(elements, element_count);
   bool copy_only = true, same_layout = host_stride_in == guest_stride && guest_stride % 4 == 0;
+  bool finite_elements = false;  // renut-ultimate (audit, 2026-11-07)
+  bool all_halves = element_count != 0;  // pgr4-nx (2026-12-07, A/B 487): every element a Copy32 swapping its halves
   u32 extent = 0;  // tekken6-nx (2026-11-23): the last vertex's used bytes (the bulk swap stops there)
   for (const HostVertexElement &element : stream_elements) {
-    copy_only &= element.conversion == ElementConversion::Copy32 && !element.swap_halves;
+    const bool finite = element.conversion == ElementConversion::Copy32Finite;
+    finite_elements |= finite;
+    copy_only &= (element.conversion == ElementConversion::Copy32 || finite) && !element.swap_halves;
     same_layout &= element.host_offset == element.guest_offset;
+    all_halves &= element.conversion == ElementConversion::Copy32 && element.swap_halves;
     extent = std::max(extent, element.guest_offset + element.host_size);
   }
   same_layout &= extent <= guest_stride && extent % 4 == 0;
+  // pgr4-nx (2026-12-07, renut_vertex_halves_one_pass, A/B 487): a stream whose elements all swap their 16-bit halves back
+  // (laid out as the guest's, with no gap a swap would touch: same_layout) is the guest's bytes under one permutation,
+  // the endian mode ^ 3 (below): one pass into upload memory, as a stream of plain copies, instead of each element
+  // through the chunk and a copy out (two passes over the bytes). The same bytes.
+  if (all_halves && same_layout && banjo::renut_gpu::VertexHalvesOnePassOn()) {
+    SwapWords(guest, host, size_t(vertex_count) * guest_stride / 4, endian ^ 3u);
+    if (banjo::renut_gpu::StoreCardsVerifyOn()) [[unlikely]] {
+      // The check: each element as the chunked pass converts it, against the one pass's bytes.
+      static std::vector<u8> scratch;
+      scratch.assign(size_t(vertex_count) * host_stride_in, 0);
+      bool same = true;
+      for (const HostVertexElement &element : stream_elements) {
+        CopyElementWords(guest + element.guest_offset, guest_stride, scratch.data() + element.host_offset,
+                         host_stride_in, vertex_count, element.host_size / 4, endian ^ 3u);
+        for (u32 v = 0; v < vertex_count && same; ++v)
+          same = std::memcmp(scratch.data() + size_t(v) * host_stride_in + element.host_offset,
+                             host + size_t(v) * host_stride_in + element.host_offset, element.host_size) == 0;
+      }
+      static uint32_t logged = 0;
+      if (!same && logged++ < 8)
+        RGPU_WARN("renut_vertex_halves_one_pass: the one pass differs from the elements' conversion (banjo_renut_store_"
+                  "cards_verify)");
+    }
+    return;
+  }
+  // renut-ultimate (audit, 2026-11-07): port 15's finite single floats leave the stream the one-pass swap below when none of
+  // the draw's vertices has a word FiniteWords would change (the chunked path otherwise, which applies it).
+  if (copy_only && same_layout && finite_elements) {
+    for (const HostVertexElement &element : stream_elements) {
+      if (element.conversion == ElementConversion::Copy32Finite &&
+          !ElementAllFinite(guest + element.guest_offset, guest_stride, vertex_count, endian)) {
+        copy_only = false;
+        break;
+      }
+    }
+  } else if (finite_elements) {
+    copy_only = false;
+  }
   // Swapping the halves after any endian swap is the endian mode ^ 3
   // (8in32 <-> 8in16, none <-> 16in32).
   constexpr u32 kSwapHalves = 3;
@@ -887,15 +948,10 @@ void ConvertVerticesImpl(const HostVertexElement *elements, u32 element_count, u
     // The host vertices are the guest vertices with their words swapped.
     // (Elements whose halves swap too take the chunked path below: a second
     // pass would read back upload memory, which is uncached.)
-    Clock::time_point start;
-    if constexpr (Census)
-      start = Clock::now();
     // tekken6-nx (2026-11-23): up to the last vertex's extent, not its whole stride (a raw layout's stride can pass its
     // last element; the bytes after it are not the stream's).
     if (vertex_count)
       SwapWords(guest, host, (size_t(vertex_count - 1) * guest_stride + extent) / 4, endian);
-    if constexpr (Census)
-      window.layouts[static_cast<size_t>(Layout::Bulk)].Add(vertex_count, Elapsed(start));
     return;
   }
   // One element of every vertex at a time, each in a loop with its format and
@@ -909,25 +965,12 @@ void ConvertVerticesImpl(const HostVertexElement *elements, u32 element_count, u
   if (!host_stride)
     return;
   const u32 per_chunk = std::max(1u, kChunkBytes / host_stride);
-  if constexpr (Census) {
-    for (size_t i = 1; i < stream_elements.size(); ++i) {
-      const auto &a = stream_elements[i - 1];
-      const auto &b = stream_elements[i];
-      if (a.conversion == ElementConversion::Copy32 && b.conversion == ElementConversion::Copy32 &&
-          a.swap_halves == b.swap_halves && a.guest_offset + a.host_size == b.guest_offset &&
-          a.host_offset + a.host_size == b.host_offset)
-        window.adjacent_pair_vertices += vertex_count;
-    }
-  }
   for (u32 first = 0; first < vertex_count; first += per_chunk) {
     const u32 count = std::min(per_chunk, vertex_count - first);
     const u8 *chunk_src = guest + size_t(first) * guest_stride;
     for (const HostVertexElement &element : stream_elements) {
       const u8 *src = chunk_src + element.guest_offset;
       u8 *dst = chunk + element.host_offset;
-      Clock::time_point start;
-      if constexpr (Census)
-        start = Clock::now();
       if (element.conversion == ElementConversion::ExpandFloat) {
         switch (endian & 3) {
         case 1:
@@ -947,28 +990,11 @@ void ConvertVerticesImpl(const HostVertexElement *elements, u32 element_count, u
         // host little-endian words
         CopyElementWords(src, guest_stride, dst, host_stride, count, element.host_size / 4,
                          element.swap_halves ? endian ^ kSwapHalves : endian);
-      }
-      if constexpr (Census) {
-        const auto elapsed = Elapsed(start);
-        const auto kind = element.conversion == ElementConversion::ExpandFloat ? Layout::Expand
-                        : element.host_size / 4 == 3 ? Layout::ThreeWords : Layout::OtherCopy;
-        window.layouts[static_cast<size_t>(kind)].Add(count, elapsed);
+        if (element.conversion == ElementConversion::Copy32Finite)  // vivapinata-nx (2026-11-03)
+          FiniteWords(dst, host_stride, count);
       }
     }
     std::memcpy(host + size_t(first) * host_stride, chunk, size_t(count) * host_stride);
-  }
-}
-
-}  // namespace
-
-void ConvertVertices(const HostVertexElement *elements, u32 element_count, u32 host_stride, const u8 *guest,
-                     u32 guest_stride, u32 vertex_count, u32 endian, u8 *host) {
-  if (render_census::Enabled()) {
-    const auto start = render_census::Clock::now();
-    ConvertVerticesImpl<true>(elements, element_count, host_stride, guest, guest_stride, vertex_count, endian, host);
-    render_census::window.conversion.Add(vertex_count, render_census::Elapsed(start));
-  } else {
-    ConvertVerticesImpl<false>(elements, element_count, host_stride, guest, guest_stride, vertex_count, endian, host);
   }
 }
 

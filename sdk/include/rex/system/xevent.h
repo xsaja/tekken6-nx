@@ -50,8 +50,7 @@ class XEvent : public XObject {
  private:
   bool manual_reset_ = false;
   std::unique_ptr<rex::thread::Event> event_;
-  // tekken6-nx (2026-11-21, thread_pulse_latch_names): the name was matched against the cvar (first pulse).
-  std::atomic<bool> pulse_latch_checked_{false};
+  std::atomic<bool> pulse_latch_checked_{false};  // tekken6-nx (thread_pulse_latch_names)
 };
 
 }  // namespace rex::system

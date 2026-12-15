@@ -1,0 +1,1 @@
+# tekken6-nx: polymorphic indirect call sites (tools/indirect_no_cache.py): empty until Tekken 6's own census.

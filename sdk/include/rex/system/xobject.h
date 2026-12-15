@@ -14,6 +14,7 @@
 #include <atomic>
 #include <concepts>
 #include <cstddef>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,13 @@ class ByteStream;
 }  // namespace rex
 
 namespace rex::system {
+
+// Port 472 (2026-12-01, audio_client_workers): a mutex the calling thread holds and gives up while one of its guest
+// kernel waits blocks (XObject::Wait, SignalAndWait, WaitMultiple; not a poll), taken again before the wait returns
+// to the guest; nullptr (the default) = none. The Audio Workers run the guest render callbacks under one such mutex,
+// so their guest code never overlaps (as on the 360, where the callbacks run one after another) while their waits
+// for the guest mixer threads do.
+void SetMutexReleasedDuringGuestWaits(std::mutex* mutex);
 
 constexpr memory::fourcc_t kXObjSignature = memory::make_fourcc('R', 'E', 'X', '\0');
 
@@ -188,24 +196,10 @@ class XObject {
   }
   X_STATUS Delete();
 
-  // tekken6-nx (2026-11-21, tekken_hang_snapshot): the last kSignalOps signal operations on this object (which guest
-  // thread, when; rex/system/hang_snapshot.h). Relaxed atomics, written without a read-modify-write: two threads that
-  // signal at the same instant may share a slot (diagnostic only).
-  struct SignalOpRecord {
-    std::atomic<uint64_t> when_ns{0};  // steady clock; 0 = empty
-    std::atomic<uint64_t> what{0};     // guest thread id << 32 | arg << 8 | op (hang::Op)
-  };
-  static constexpr uint32_t kSignalOps = 4;
-  // Records one (no-op when the cvar is off). Out of line: hang_snapshot.cpp.
-  void NoteSignalOp(uint8_t op, uint32_t arg = 0);
-  const SignalOpRecord& signal_op(uint32_t i) const { return signal_ops_[i % kSignalOps]; }
-  uint32_t signal_op_count() const { return signal_op_n_.load(std::memory_order_relaxed); }
-
   virtual bool Save(stream::ByteStream* stream) {
     (void)stream;
     return false;
   }
-
   static object_ref<XObject> Restore(KernelState* kernel_state, Type type,
                                      stream::ByteStream* stream);
 
@@ -234,14 +228,6 @@ class XObject {
 
   // Called on successful wait.
   virtual void WaitCallback() {}
- public:
-  // Hang diagnostics: host state of the wait handle, empty if not waitable.
-  std::string DebugWaitState() {
-    auto* wait_handle = GetWaitHandle();
-    return wait_handle ? wait_handle->debug_state() : std::string();
-  }
-
- protected:
   virtual rex::thread::WaitHandle* GetWaitHandle() { return nullptr; }
 
   // Creates the kernel object for guest code to use. Typically not needed.
@@ -255,8 +241,20 @@ class XObject {
 
   // Stash native pointer into X_DISPATCH_HEADER
   static void StashHandle(X_DISPATCH_HEADER* header, uint32_t handle) {
-    header->wait_list_flink = kXObjSignature;
     header->wait_list_blink = handle;
+    // Publish wait_list_blink before readers observe kXObjSignature without global lock.
+    constexpr uint32_t kSigBe = rex::byte_swap(static_cast<uint32_t>(kXObjSignature));
+    if ((reinterpret_cast<uintptr_t>(header) & 3u) == 0u) {
+#if defined(__GNUC__) || defined(__clang__)
+      __atomic_store_n(reinterpret_cast<uint32_t*>(&header->wait_list_flink), kSigBe,
+                       __ATOMIC_RELEASE);
+#else
+      std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(&header->wait_list_flink))
+          .store(kSigBe, std::memory_order_release);
+#endif
+    } else {
+      header->wait_list_flink = kXObjSignature;
+    }
   }
 
   static uint32_t TimeoutTicksToMs(int64_t timeout_ticks);
@@ -269,6 +267,16 @@ class XObject {
  private:
   std::atomic<int32_t> pointer_ref_count_;
 
+ protected:
+  // Game-code batch 4, idea 256: a semaphore's count word, when the kernel's imports may change it without a full wait or
+  // release (rex/thread/semaphore_word.h); null for every other object. Set once, before the object has a handle's user.
+  rex::thread::SemaphoreWord* fast_semaphore_ = nullptr;
+
+ public:
+  rex::thread::SemaphoreWord* fast_semaphore() const { return fast_semaphore_; }
+
+ private:
+
   Type type_;
   std::vector<X_HANDLE> handles_;
   std::string name_;  // May be zero length.
@@ -277,9 +285,6 @@ class XObject {
   // if we allocated it!
   uint32_t guest_object_ptr_ = 0;
   bool allocated_guest_object_ = false;
-
-  SignalOpRecord signal_ops_[kSignalOps];
-  std::atomic<uint32_t> signal_op_n_{0};
 };
 
 template <typename T>

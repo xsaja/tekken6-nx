@@ -112,12 +112,6 @@ void MaybeYield();
 void SyncMemory();
 
 // Sleeps the current thread for at least as long as the given duration.
-// tekken6-nx (2026-11-20, thread_stall_report_s): what the calling thread is about to wait for, as the kernel entry
-// sees it (kind: "obj" / "sigwait" / "cs" / "multi"; a / b: handles or guest addresses, ta / tb: type letters). A wait
-// that stays blocked longer than thread_stall_report_s prints it to stderr with the waited object's state. Plain
-// stores into a thread_local: free to call on every wait.
-void SetWaitNote(const char* kind, uint32_t a, char ta, uint32_t b, char tb, uint32_t guest_thread_id);
-
 void Sleep(std::chrono::microseconds duration);
 template <typename Rep, typename Period>
 void Sleep(std::chrono::duration<Rep, Period> duration) {
@@ -213,9 +207,6 @@ class WaitHandle {
   // Switch's libstdc++ a walk of the class hierarchy comparing type names with strcmp). nullptr elsewhere.
   virtual void* posix_wait_handle() { return nullptr; }
 
-  // Human-readable host state of the object, for hang diagnostics.
-  virtual std::string debug_state() const { return std::string(); }
-
  protected:
   WaitHandle() = default;
 };
@@ -299,11 +290,9 @@ class Event : public WaitHandle {
   virtual void Pulse() = 0;
 
   // tekken6-nx (2026-11-21, thread_pulse_latch_names): a pulse that finds nobody waiting is remembered (a counter)
-  // instead of dropped; the next single-object wait or SignalAndWait on this event consumes one and returns success at
-  // once. Tekken 6's rain jobs pulse their condition variable without the mutex and wait with no predicate
-  // (sub_822E1AA0 / sub_822E1B28): a pulse that lands before the waiter is armed froze the game. `hook` (optional) is
-  // called outside the event's lock with kind 0 (a pulse was latched) or 1 (a wait consumed one) and that kind's
-  // running total. Default: not supported (no-op).
+  // and taken by the next wait on the event, which returns at once. `hook` (may be null) is called outside the
+  // event's lock with kind 0 (a pulse was latched) or 1 (a wait consumed one) and that kind's running total.
+  // The ultimate rebase: on the Switch's address-wait events with thread_event_pulse_exact (PulseExact).
   using PulseLatchHook = void (*)(const char* name, int kind, uint64_t total);
   virtual void EnablePulseLatch(const char* name, PulseLatchHook hook) {}
 };
@@ -312,6 +301,9 @@ class Event : public WaitHandle {
 // https://msdn.microsoft.com/en-us/library/windows/desktop/ms682438(v=vs.85).aspx
 class Semaphore : public WaitHandle {
  public:
+  // Game-code batch 4, idea 255: the count's word when waits and releases may change it without the mutex (Switch with
+  // thread_semaphore_fast), else null.
+  virtual class SemaphoreWord* fast_word() { return nullptr; }
   // Creates a new semaphore object.
   // The initial_count must be greater than or equal to zero and less than or
   // equal to maximum_count. The state of a semaphore is signaled when its count
@@ -340,10 +332,6 @@ class Mutant : public WaitHandle {
   // Releases ownership of the specified mutex object.
   // Returns false if the calling thread does not own the mutant object.
   virtual bool Release() = 0;
-
-  // tekken6-nx (2026-11-21, diagnostics): how many times the calling thread holds the mutant (0 = it does not own
-  // it); -1 = unknown on this platform.
-  virtual int32_t HeldByCurrentThread() const { return -1; }
 };
 
 // Models a Win32-like timer object.

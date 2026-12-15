@@ -19,17 +19,35 @@
  * a new one), so the game may record the next frame's while it replays.
  */
 #pragma once
+#include <atomic>
 
 #include <string>
 
 #include <rex/types.h>
 
 #include "renut_engine/gpu/render/draw.h"
+#include "renut_engine/gpu/guest/guest_memory.h"  // pgr4-nx (2026-12-10): GuestPtr, for the inline test below
 
 namespace renut::gpu {
 
-// True while the device records a command buffer.
-bool IsRecordingCommandBuffer(u32 device_va);
+// True while the device records a command buffer. pgr4-nx (2026-12-10, the game thread's host code): inline (the
+// device's command buffer word): every draw hook asked it through a call into command_buffers.cpp.
+// Port 761 (NFSMW-Renut, d76c8986): a port whose D3D records none (XDK 2.0.2135) sets kDeviceOffsetCommandBuffer to 0:
+// always false, where the word read at another layout's offset was something else.
+[[gnu::always_inline]] inline bool IsRecordingCommandBuffer(u32 device_va) {
+  if constexpr (d3d::kDeviceOffsetCommandBuffer == 0)
+    return false;
+  const auto *word = GuestPtr<const be_u32>(device_va + d3d::kDeviceOffsetCommandBuffer);
+  return word && u32(*word) != 0;
+}
+
+// halo3-nx (2026-11-03, banjo_renut_recorded_binds; d3d/hooks/shader.cpp): a game thread, at a draw: the id of the
+// D3DVertexShader_Bind its shader has now (0: none). The render thread, before that draw: the shader record takes it.
+u32 LastBindingOf(u32 shader_va);
+// ssasr-nx (2026-11-27, batch 5 H9): raised when a shader's last binding may have changed (d3d/hooks/shader.cpp).
+extern std::atomic<uint32_t> g_last_binding_gen;
+void NoteDrawBindingsChanged();  // pgr4-nx (2026-12-11, A/B 606): raised with it (backend/queued.cpp)
+void ApplyBindingLocked(u32 id);
 
 // After the original BeginCommandBuffer: drops what the buffer held before.
 void BeginRecording(u32 device_va, u32 command_buffer_va);
@@ -39,9 +57,11 @@ void BeginRecording(u32 device_va, u32 command_buffer_va);
 // copies them into the buffer.
 void RecordDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes);
 
-// Records a Begin*Vertices draw whose 'bytes' of vertex data the game writes
-// to 'scratch' after the call; copied at the device's next hooked call.
-void RecordDeferredDraw(u32 device_va, const DrawCall &call, const u8 *scratch, u32 bytes);
+// Records a Begin*Vertices draw whose 'bytes' of vertex data (and optional
+// 'index_bytes' of index data, BeginIndexedVertices': deadpool-nx) the game writes
+// to 'scratch' / 'index_scratch' after the call; copied at the device's next hooked call.
+void RecordDeferredDraw(u32 device_va, const DrawCall &call, const u8 *scratch, u32 bytes,
+                        const u8 *index_scratch = nullptr, u32 index_bytes = 0);
 
 void RecordClear(u32 device_va, u32 flags, const ClearRect *rect, const float color[4],
                  float depth, u32 stencil);
@@ -58,10 +78,18 @@ std::string ReplayRepeatCensusReport();
 // banjo-nx (2026-10-28, banjo_renut_diag_packet_census): replayed draws a whole-state keyed cache would answer.
 std::string PacketCensusReport();
 std::string StateSourceReport();  // banjo-nx (2026-10-26, banjo_renut_diag_fast_census)
+std::string RecordLockReport();  // blur-nx (2026-11-17): NewOp's memo census and the record lock's slow paths
 
 // Copies the data of the device's recorded Begin*Vertices draw, if any. Any
 // thread, with or without State().mutex.
 void FlushRecordedVertices(u32 device_va);
+// ssasr-nx (2026-11-26, batch 4 #15): FlushRecordedVertices' fast path inline: nothing of this device's waits
+// (blur_renut_flush_fast_local's count; the caller tests HookFastPathsOn).
+extern std::atomic<u32> *const g_recorded_pending_by_device;
+inline bool RecordedVerticesNoneFor(u32 device_va) {
+  // ssasr-nx (2026-11-27): relaxed (was acquire): nonzero goes on to FlushRecordedVertices and its lock.
+  return g_recorded_pending_by_device[(device_va * 2654435761u) >> 26].load(std::memory_order_relaxed) == 0;
+}
 
 // D3DDevice_RunCommandBuffer on a device that is not recording: queues the
 // buffer's replay on it, with the device's state now (the constants the
@@ -97,5 +125,9 @@ std::string ShadowSortReport();
 // banjo-nx (2026-10-27, banjo_renut_shadow_sort): a shader object's content hash and whether its draws may be reordered
 // (draw.h ShaderSortableByHash), where it is made; any thread.
 void NoteShaderSortKey(u32 va, uint64_t hash, bool sortable);
+
+// sasrt-nx (2026-10-21, sasrt_renut_constant_f4_pending): for a game's D3DDevice_BeginShaderConstantF4 hook, after the original
+// succeeded: the range's float constant groups pending again on the device, so a recorded draw takes them from it.
+void KeepConstantF4Pending(u32 device_va, bool pixel, u32 start, u32 count);
 
 } // namespace renut::gpu

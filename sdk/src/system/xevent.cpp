@@ -12,8 +12,8 @@
 #include <rex/logging.h>
 #include <rex/stream.h>
 #include <rex/sys_counters.h>
+#include <rex/system/wait_registry.h>
 #include <rex/system/xevent.h>
-#include <rex/system/hang_snapshot.h>
 #include <rex/system/xthread.h>
 #include <rex/cvar.h>
 
@@ -26,7 +26,8 @@ REXCVAR_DEFINE_STRING(thread_pulse_latch_names, "RainCondvar", "Threading",
                       "WaitForSingleObject or SignalObjectAndWait on the event takes the latch and returns at once. "
                       "Tekken 6's rain jobs pulse RainCondvar without holding RainMutex and wait on it with no "
                       "predicate (sub_822E1AA0 / sub_822E1B28): a pulse that landed before the waiter was armed "
-                      "froze the rain stages at 0 fps. Empty = off (a pulse with no waiter does nothing, as Windows)");
+                      "froze the rain stages at 0 fps. Empty = off (a pulse with no waiter does nothing, as Windows). "
+                      "Needs thread_event_pulse_exact (the Switch's address-wait events)");
 
 namespace rex::system {
 
@@ -129,13 +130,16 @@ void XEvent::Query(uint32_t* out_type, uint32_t* out_state) {
 
 int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
   REX_SYS_CENSUS(rex::syscount::kCensusEventSet, 1);
-  NoteSignalOp(hang::kOpSet);  // tekken6-nx (2026-11-21, tekken_hang_snapshot)
+  // blur-nx (2026-11-14, rex/system/wait_registry.h): the stall dumps' record of this set.
+  waitreg::NoteSignalOf(this, waitreg::kSet);
   event_->Set();
   return 1;
 }
 
 int32_t XEvent::Pulse(uint32_t priority_increment, bool wait) {
-  NoteSignalOp(hang::kOpPulse);
+  REX_SYS_CENSUS(rex::syscount::kCensusEventPulse, 1);                  // port 405
+  REX_SYS_SWITCH_COUNT(rex::syscount::kSwitchEventPulse, 1);            // port 405
+  waitreg::NoteSignalOf(this, waitreg::kPulse);
   // tekken6-nx (2026-11-21, thread_pulse_latch_names): the name is matched once, at the first pulse (the name is set
   // after Initialize, by SetAttributes).
   if (!pulse_latch_checked_.load(std::memory_order_acquire) &&
@@ -150,13 +154,13 @@ int32_t XEvent::Pulse(uint32_t priority_increment, bool wait) {
 }
 
 int32_t XEvent::Reset() {
-  NoteSignalOp(hang::kOpReset);
+  waitreg::NoteSignalOf(this, waitreg::kReset);
   event_->Reset();
   return 1;
 }
 
 void XEvent::Clear() {
-  NoteSignalOp(hang::kOpReset);
+  waitreg::NoteSignalOf(this, waitreg::kReset);
   event_->Reset();
 }
 

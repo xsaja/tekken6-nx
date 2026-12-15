@@ -89,8 +89,13 @@ non_argument_as_local_keep = [
 setjmp_address = 0x826C8510
 longjmp_address = 0x826C81F0
 
+# A detected jump table whose entries reach an earlier function after a run inside the function is rejected as a
+# whole (the bctr dispatches through CTR); keeping the run turned the later selectors into a default trap
+# (tekken6-nx's rule since its first codegen; sdk/src/codegen/function_scanner.cpp).
+jump_table_reject_earlier_target = true
+
 project_name = "renut"
-file_path = "../../game/Default.xex"
+file_path = "assets/default.xex"
 out_directory_path = "generated"
 
 [functions]

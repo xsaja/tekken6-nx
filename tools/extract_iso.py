@@ -2,14 +2,14 @@
 """Extracts an Xbox 360 game disc image (.iso, XDVDFS) into a folder and prints the information of its default.xex.
 
 Pure Python 3.8+, no dependencies and no external extraction tool. Stage 1 of the build: the result,
-../game, is the game folder that app/renut_manifest.toml and the console build read.
+assets/game_root, is the game folder that app/masseffect_manifest.toml and the console build read.
 
 Usage:
-    python3 tools/extract_iso.py "path/to/Tekken 6.iso"                 extract into ../game
-    python3 tools/extract_iso.py "path/to/Tekken 6.iso" -o some/folder  extract somewhere else
-    python3 tools/extract_iso.py "path/to/Tekken 6.iso" --list          list the files, extract nothing
-    python3 tools/extract_iso.py "path/to/Tekken 6.iso" --xex-only      extract only default.xex
-    python3 tools/extract_iso.py ../game/default.xex --info       print the XEX header of an extracted game
+    python3 tools/extract_iso.py "path/to/Mass Effect.iso"                 extract into assets/game_root
+    python3 tools/extract_iso.py "path/to/Mass Effect.iso" -o some/folder  extract somewhere else
+    python3 tools/extract_iso.py "path/to/Mass Effect.iso" --list          list the files, extract nothing
+    python3 tools/extract_iso.py "path/to/Mass Effect.iso" --xex-only      extract only default.xex
+    python3 tools/extract_iso.py assets/game_root/default.xex --info       print the XEX header of an extracted game
 
 What it does:
   1. Finds where the game partition starts (XGD1, XGD2, XGD3 or a raw partition image).
@@ -29,9 +29,7 @@ import sys
 SECTOR = 2048
 XDVDFS_MAGIC = b"MICROSOFT*XBOX*MEDIA"
 ATTR_DIRECTORY = 0x10
-TEKKEN6_TITLE_ID = 0x4E4D07FC
-# Default.xex of Tekken 6 (Europe/USA, Rev 1): the only executable the codegen config is written for.
-TEKKEN6_XEX_SHA256 = "ee138a4fe8d32a0edc131451377f4377041a49626153fa992db24f5420a7f15c"
+MASS_EFFECT_TITLE_ID = 0x4D5307E8
 MAX_DIRECTORY_BYTES = 256 << 20     # a directory table larger than this is a damaged image
 
 # Offsets where the game partition starts, by disc type (the volume descriptor is 32 sectors further).
@@ -239,16 +237,11 @@ def print_xex_info(path):
             print("  Default stack size    : %s bytes" % f"{optional[0x00020200]:,}")
 
     print()
-    if title_id == TEKKEN6_TITLE_ID:
-        print("  >> The Title ID is that of Tekken 6 (Xbox 360). Good.")
+    if title_id == MASS_EFFECT_TITLE_ID:
+        print("  >> The Title ID is that of Mass Effect (Xbox 360). Good.")
     elif title_id is not None:
-        print("  >> Note: this port is written for Tekken 6 (Title ID %08X); this executable has %08X."
-              % (TEKKEN6_TITLE_ID, title_id))
-    import hashlib
-    with open(path, "rb") as fx:
-        digest = hashlib.sha256(fx.read()).hexdigest()
-    print("  SHA-256               : %s (%s)" % (digest, "supported" if digest == TEKKEN6_XEX_SHA256
-                                                   else "NOT the supported Rev 1 executable"))
+        print("  >> Note: this port is written for Mass Effect 1 (Title ID %08X); this executable has %08X."
+              % (MASS_EFFECT_TITLE_ID, title_id))
     print("The image base address and the entry point are the numbers the manifest and the overrides refer to.")
 
 
@@ -258,7 +251,7 @@ def print_xex_info(path):
 
 def default_output():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(os.path.dirname(root), "game")
+    return os.path.join(root, "assets", "game_root")
 
 
 def extract_image(image, out_dir, list_only=False, xex_only=False):
@@ -305,7 +298,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Extracts an Xbox 360 .iso and prints the XEX information.")
     parser.add_argument("input", help="the .iso, or a .xex (with --info)")
     parser.add_argument("-o", "--output", default=default_output(),
-                        help="destination folder (default: ../game, next to this repository)")
+                        help="destination folder (default: assets/game_root of this repository)")
     parser.add_argument("--list", action="store_true", help="list the contents, extract nothing")
     parser.add_argument("--xex-only", action="store_true", help="extract only default.xex (and .xexp patches)")
     parser.add_argument("--info", action="store_true", help="the input is a .xex: print its header and exit")

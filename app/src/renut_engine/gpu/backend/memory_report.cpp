@@ -8,6 +8,9 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <string>
+
+#include <fmt/format.h>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -19,6 +22,9 @@
 #include <unistd.h>  // banjo-nx (2026-10-28): sbrk (the heap's room, O(1))
 extern "C" size_t __nx_heap_size;  // libnx; the SDK's runtime_switch.cpp sets it
 extern "C" char *fake_heap_start, *fake_heap_end;  // libnx: the malloc heap's bounds
+// banjo-nx (2026-11-01): the guest memory core (sdk guest_memory_switch.cpp): the backing committed from the heap.
+extern "C" size_t RexGmCommittedBytes(void);
+extern "C" size_t RexGmChunkCount(void);
 #endif
 
 #include <rex/cvar.h>
@@ -35,16 +41,24 @@ extern "C" char *fake_heap_start, *fake_heap_end;  // libnx: the malloc heap's b
 #if defined(PLUME_DEKO3D)
 #include <plume_deko3d.h>  // banjo-nx (2026-10-28, h10): the GPU region's figures
 #endif
+#include <rex/filesystem/devices/host_path_file.h>  // sasrt-nx (2026-11-09 night; port 58): the range cache's bytes
+#if defined(__SWITCH__)
+#include <threading_switch.h>  // sasrt-nx (2026-11-09 night; port 58): RexSwitchStackFigures
+#include <guest_memory_switch.h>  // sasrt-nx (2026-11-09 night; port 58): RexGmDecommitFigures
+#endif
+REXCVAR_DECLARE(int32_t, switch_guest_stack_mb);  // sasrt-nx (2026-11-09 night; port 58): sdk system/xthread.cpp
 
 REXCVAR_DEFINE_DOUBLE(renut_memory_report, 30.0, "Nuts&Bolts/Debug",
                       "Seconds between memory reports in the log (process, GPU and the "
                       "renderer's pools); 0 turns them off.");
 // banjo-nx (2026-10-28, per-draw night: the heap): see the Switch heap line below.
-REXCVAR_DEFINE_INT32(banjo_renut_heap_walk_every, 10, "Nuts&Bolts/Debug",
+// Port 744 (blacklight_reswitch r109, 2026-12-09): never by default. At 10 (every 5 minutes) the walk was still one
+// frame of 25-46 ms each time, in every player's game, for a log line.
+REXCVAR_DEFINE_INT32(banjo_renut_heap_walk_every, 0, "Nuts&Bolts/Debug",
                      "Switch: the heap's in-use figures (mallinfo, which walks every free piece of the heap with the "
                      "malloc lock held: 25-46 ms on the render thread in the d4 city) every Nth memory report (10: "
-                     "every 5 minutes at the 30 s default); the reports between print the heap's room only (O(1)). "
-                     "1: every report (as before); 0: never.")
+                     "every 5 minutes at the 30 s default, as before); the reports between print the heap's room only "
+                     "(O(1)). 1: every report; 0 (the default): never.")
     .range(0, 1000);
 
 namespace renut::gpu {
@@ -155,8 +169,8 @@ void MaybeReportMemory() {
       const uint64_t room = (top && fake_heap_end > top) ? uint64_t(fake_heap_end - top) : 0;
       const uint64_t taken = (top && top > fake_heap_start) ? uint64_t(top - fake_heap_start) : 0;
       RGPU_INFO("Memory: heap {:.0f} MB taken from it so far of {:.0f} MB, {:.0f} MB never handed out (the in-use "
-                "figures every {} reports, banjo_renut_heap_walk_every)",
-                Mb(taken), Mb(heap), Mb(room), every);
+                "figures {}, banjo_renut_heap_walk_every)",
+                Mb(taken), Mb(heap), Mb(room), every > 0 ? fmt::format("every {} reports", every) : std::string("off"));
     }
   }
 #if defined(PLUME_DEKO3D)
@@ -166,13 +180,49 @@ void MaybeReportMemory() {
     plume::Deko3DGpuRegionInfo r;
     plume::Deko3DGpuRegionFigures(r);
     if (r.on)
+      // sasrt-nx 1.0.1 (2026-11-24): and its free bottom (what the heap can have back) and the CPU side's reserve's
+      // refusals (sasrt_region_cpu_reserve_mb)
       RGPU_INFO("Memory: GPU region {:.0f} MB at the heap's top: {} blocks {:.0f} MB (peak {:.0f}), {:.0f} MB free in {} "
-                "ranges (largest {:.0f} MB); grown {} times, {} times given back ({:.0f} MB), {} blocks not placed in it",
+                "ranges (largest {:.0f} MB, {:.0f} MB at its bottom); grown {} times, {} times given back ({:.0f} MB), "
+                "{} blocks not placed in it, {} refused for the CPU side's reserve",
                 Mb(r.size), r.blocks, Mb(r.used), Mb(r.peak), Mb(r.freeBytes), r.freeRanges, Mb(r.largestFree),
-                r.growths, r.givebacks, Mb(r.givenBack), r.refused);
+                Mb(r.freeBottom), r.growths, r.givebacks, Mb(r.givenBack), r.refused, r.reserveRefused);
+    // sasrt-nx (2026-11-11, sasrt_target_block_cache_mb)
+    plume::Deko3DTargetCacheInfo c;
+    plume::Deko3DTargetCacheFigures(c);
+    RGPU_INFO("Memory: kept target blocks {} ({:.0f} MB); so far {} targets took one, {} made a new one, {} kept, {} "
+              "dropped over the cap, {} given back (sasrt_target_block_cache_mb)",
+              c.blocks, Mb(c.bytes), c.hits, c.misses, c.kept, c.evicted, c.released);
+  }
+  // banjo-nx (2026-11-01, the console's out-of-memory crash): the heap's biggest users that the lines above do not
+  // name: the game's own memory (its committed backing), and deko3d's shader objects with the GLSL they hold (unpacked
+  // on demand now: plume::Deko3DGlslSource) and its pipeline objects.
+  {
+    uint64_t shaders = 0, glsl = 0;
+    plume::Deko3DShaderMemory(shaders, glsl);
+    RGPU_INFO("Memory: heap users: guest memory {:.0f} MB committed in {} chunks; deko3d {} shader objects, {:.1f} MB "
+              "of GLSL alive, {} graphics pipeline objects",
+              Mb(RexGmCommittedBytes()), RexGmChunkCount(), shaders, Mb(glsl), plume::Deko3DPipelineCount());
   }
 #endif
 #endif
+  // sasrt-nx (2026-11-09 night; port 58): the CPU side's known holders (the command buffers are in the GPU line).
+  {
+    size_t live = 0, kept = 0, kept_bytes = 0;
+#if defined(__SWITCH__)
+    RexSwitchStackFigures(&live, &kept, &kept_bytes);
+#endif
+    const rex::filesystem::StatsRanges ranges = rex::filesystem::ReadStatsRanges();
+    const uint64_t stack_mb = uint64_t(REXCVAR_GET(switch_guest_stack_mb));
+    RGPU_INFO("Memory: CPU: guest thread stacks {} in use x {} MB ({} MB) + {} kept ({:.0f} MB); I/O range cache {:.0f} "
+              "MB", live, stack_mb, uint64_t(live) * stack_mb, kept, Mb(kept_bytes), Mb(ranges.bytes_live));
+#if defined(__SWITCH__)
+    size_t committed = 0, chunks = 0, asked = 0, freed = 0;
+    RexGmDecommitFigures(&committed, &chunks, &asked, &freed);
+    RGPU_INFO("Memory: guest: {:.0f} MB committed in {} chunks; decommits asked for {:.0f} MB and freed {:.0f} MB (a "
+              "chunk goes only when a decommit covers all of it)", Mb(committed), chunks, Mb(asked), Mb(freed));
+#endif
+  }
   RGPU_INFO("Memory: GPU: {} render targets {:.0f} MB (x{:.3g} scale), {} textures {:.0f} MB (of "
             "which {} resolve targets {:.0f} MB), memexport {:.0f} MB",
             targets, Mb(target_bytes), ResolutionScale().Factor(), textures.textures, Mb(textures.bytes),

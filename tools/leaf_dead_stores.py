@@ -145,7 +145,11 @@ COMMENT = re.compile(r'^\t// (\S+)[ \t]*(.*)$')
 LABEL = re.compile(r'^loc_([0-9A-F]{8}):')
 # A direct call; also inside a macro that keeps it as its fallback (REX_MEMCPY_CONST(n, sub_X(ctx, base)) of
 # tools/inline_memcalls.py: the inline path reads no more than the call does, so it counts as the call).
-CALL = re.compile(r'\b(__imp__)?sub_([0-9A-F]{8})\(ctx, base\)')
+# renut-ultimate (2026-12-10, found by the blacklight_reswitch audit): tools/inline_leaves.py's form of a call of a
+# tiny leaf, `REX_INL(sub_X)(ctx, base);`, is that call too. tools/post_codegen.py takes it back out before every
+# analysis, but a standalone run on a finished tree (a --check, a census, a bisect) saw no call there, so what the leaf
+# reads was not read (blacklight_reswitch's tree lost a `lis r4,1` in front of one and crashed at boot).
+CALL = re.compile(r'\b(__imp__)?sub_([0-9A-F]{8})(?:\(ctx, base\)|(?<=REX_INL\(sub_[0-9A-F]{8})\)\(ctx, base\))')
 OTHER_CALL = re.compile(r'\b(\w+)\(ctx, base\)')
 GOTO = re.compile(r'\bgoto loc_([0-9A-F]{8});')
 LEAF_STORE = re.compile(r'REX_LEAF_(?:STORE|DEAD_R|DEAD_F)\((\w+), ([rf]\d+)\)')
@@ -294,6 +298,17 @@ def parse_function(lines):
             for k, line in enumerate(chunk):
                 if k < skip_to:
                     continue
+                # fable2-nx (2026-11-13): the generator's setjmp / longjmp (ppc_setjmp / ppc_longjmp, keyed by the guest
+                # jmp_buf address in r3) read the registers but have no "(ctx, base)": the r3 write before a longjmp was
+                # left out as dead (Fable 2's Lua error throw, ProcessAndProcessAndProcess158_82BCCB88: abort() in
+                # ppc_longjmp at the first Lua error). They read everything; a longjmp does not come back.
+                if 'ppc_longjmp(' in line:
+                    node.use = ALL
+                    node.exit = True
+                    falls = False
+                    break
+                if 'ppc_setjmp(' in line:
+                    node.use = ALL
                 h = HOOK_CALL.match(line)
                 if h and h.group(1) in MID_ASM_HOOKS:
                     node.use |= regs(line[h.end():])  # the registers it takes by reference
@@ -312,7 +327,9 @@ def parse_function(lines):
                         node.use = ALL
                 c = CALL.search(line)
                 if c:
-                    node.call = (int(c.group(2), 16), bool(c.group(1)))
+                    # (an inline leaf, REX_INL(sub_X), runs a copy of sub_X's own body: a known call, as __imp__sub_X)
+                    node.call = (int(c.group(2), 16),
+                                 bool(c.group(1)) or line[max(0, c.start() - 8):c.start()] == 'REX_INL(')
                     rest = line[c.end():].lstrip(';') + ' ' + ' '.join(chunk[k + 1:k + 2])
                     if re.match(r'^\s*return;', rest) or (line.startswith('if') and 'return;' in line):
                         node.tail = True
@@ -375,6 +392,101 @@ def sections(img):
     return out
 
 
+COPY_LISTS = {os.path.normcase(os.path.join(ROOT, 'app', 'src', 'cpu', 'hot', n))
+              for n in ('localized.txt', 'localized_bulk.txt')}
+NON_HOOK_LIST = os.path.normcase(os.path.join(ROOT, 'app', 'indirect_promotions.txt'))  # blur-nx (2026-11-12): below
+# renut-ultimate (2026-12-09, game-code idea 72): the polymorphic sites' list names call sites' functions too, hooking
+# nothing (its functions read as named by a source made their LiveOut everything).
+NON_HOOK_LIST_NO_CACHE = os.path.normcase(os.path.join(ROOT, 'app', 'indirect_no_cache.txt'))
+# ssasr-nx (2026-11-27, loads batch M3): mentions that name a function without calling it, left out of address_taken's
+# scan: the natives' lists (hand.txt, ssasr_natives.txt: a native runs for the same direct callers, like a copy's hook;
+# but hand.txt's calls= names stay: a hand-written native calls those from C++, which may read anything after them),
+# the code generator's keep / exclude arrays in a toml (non_volatile_as_local_exclude, non_argument_as_local_keep,
+# non_volatile_as_local_keep; not a [functions] table: below), and in C++ comments, string literals and the natives' enum
+# names (kNative_<address>). The census (out/loads_plan.md, M3): 208 of the 790 functions the sources name were named
+# only so, every one with LiveOut ALL, 31.7 % of the main thread's samples in the console race loadsA (the natives of
+# sub_82468C28, 82469D78, 82456A70 and the copies of 824568C8, 8246AC00 first): their copies and natives wrote back
+# every volatile register they touched at each return, and reloaded them after their own calls to do it. A mention in
+# C++ code (a hook, a host call of a guest function) still counts. SSASR_LIVE_OUT_NAMES_ALL=1: every mention, as before.
+NAMES_ALL = os.environ.get('SSASR_LIVE_OUT_NAMES_ALL', '0') == '1'
+NATIVE_LISTS = {os.path.normcase(os.path.join(ROOT, 'app', 'src', 'cpu', 'hot', n))
+                for n in ('ssasr_natives.txt',)}
+HAND_LIST = os.path.normcase(os.path.join(ROOT, 'app', 'src', 'cpu', 'hot', 'hand.txt'))
+TOML_NONCALLING_ARRAYS = ('non_volatile_as_local_exclude', 'non_argument_as_local_keep', 'non_volatile_as_local_keep')
+
+
+def calling_text(path, text):
+    """ssasr-nx (loads batch M3): `text` with the mentions that cannot call blanked (same length): a toml's code
+    generator keep / exclude arrays; C++ comments, string and character literals and kNative_<address> names;
+    hand.txt but for its calls= lists (the hand-written natives' callees)."""
+    if os.path.normcase(os.path.abspath(path)) == HAND_LIST:
+        # A native tools/ssasr_native_gen.py writes from its copy (an ssasr_natives.txt entry) runs the copy's own
+        # statements: after a call it reads what the generated caller reads, which the call site already describes.
+        # The calls= of the others, written by hand, count.
+        generated = set()
+        try:
+            for line in open(os.path.join(ROOT, 'app', 'src', 'cpu', 'hot', 'ssasr_natives.txt'), encoding='utf-8'):
+                m = re.match(r'\s*([0-9A-Fa-f]{8})\b', line)
+                if m:
+                    generated.add(m.group(1).upper())
+        except OSError:
+            pass
+        out = []
+        for line in re.sub(r'#[^\n]*', ' ', text).split('\n'):
+            m = re.match(r'\s*(?:sub_)?([0-9A-Fa-f]{8})\b', line)
+            if m and m.group(1).upper() in generated:
+                continue
+            out += re.findall(r'\bcalls=(\S+)', line)
+        return ' '.join(out)
+    if path.endswith('.toml'):
+        s = text
+        for key in TOML_NONCALLING_ARRAYS:
+            m = re.search(r'^' + key + r'\s*=\s*\[', s, re.M)
+            if not m:
+                continue
+            depth, j = 0, m.end() - 1
+            while j < len(s):
+                if s[j] == '[':
+                    depth += 1
+                elif s[j] == ']':
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            s = s[:m.start()] + re.sub(r'[^\n]', ' ', s[m.start():j + 1]) + s[j + 1:]
+        # (Not a [functions] table: app/overrides.toml's lists the functions tools/pointer_fixpoint.py found through
+        # code pointers, in data or built in code. Those are reached through pointers that this scan's own data-word
+        # and lis-pair passes may not see, so their mention keeps them taken.)
+        return s
+    if not path.endswith(('.cpp', '.h', '.hpp', '.inc', '.c')):
+        return text
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith('//', i):
+            j = text.find('\n', i)
+            j = n if j < 0 else j
+        elif text.startswith('/*', i):
+            j = text.find('*/', i + 2)
+            j = n if j < 0 else j + 2
+        elif c in '"\'' and not (c == '\'' and i > 0 and text[i - 1].isalnum()):  # (not a digit separator: 0x8200'0000)
+            j = i + 1
+            while j < n and text[j] != c and text[j] != '\n':
+                j += 2 if text[j] == '\\' else 1
+            j = min(n, j + 1)
+        else:
+            out.append(c)
+            i += 1
+            continue
+        out.append(re.sub(r'[^\n]', ' ', text[i:j]))
+        i = j
+    return re.sub(r'\bkNative_[0-9A-Fa-f]{8}\b', lambda m: ' ' * len(m.group(0)), ''.join(out))
+# sasrt-nx (2026-11-11, port 74; its idea 37): every function's LiveOut, for tools/localize_native.py (a copy writes back
+# at a return only the volatile registers a caller can read).
+LIVE_OUT_JSON = os.path.join(ROOT, 'out', 'leaf_live_out.json')
+
+
 def address_taken(gen, image, starts, bodies):
     pch = open(glob.glob(os.path.join(gen, '*_pch.h'))[0], encoding='utf-8').read()
     value = lambda name: int(re.search(r'#define %s (0x[0-9A-Fa-f]+)' % name, pch).group(1), 16)
@@ -410,6 +522,18 @@ def address_taken(gen, image, starts, bodies):
                     if a in starts and a not in resolved:
                         taken[a].add('lis pair')
     taken[ENTRY_POINT].add('entry point')
+    # blur-nx (2026-11-12, from sasrt-nx's guard finding): a promoted indirect call with several targets is one line
+    # (`if (REX_PROMOTED_IS(...)) { ... sub_A(ctx, base); } else if (REX_PROMOTED_IS(...)) { ... sub_B(ctx, base); }`),
+    # and the parse below records its first target only as the node's call: B's LiveOut would miss what this caller
+    # reads after it. Every promoted target is an indirect call's target, so its LiveOut must be everything anyway:
+    # marked here. In Blur every one of the 34 later targets was already taken by a data word or a lis pair (no change).
+    promoted = re.compile(r'REX_PROMOTED_IS\(ctr\.u32, 0x([0-9A-F]{8})u\)')
+    for addr, (_, lines) in bodies.items():
+        for line in lines:
+            if 'REX_PROMOTED_IS' in line:
+                for t in promoted.findall(line):
+                    if int(t, 16) in starts:
+                        taken[int(t, 16)].add('promoted target')
     # Every address the port's own sources name (hooks, natives, verify, host code calling guest functions).
     sources = [os.path.join(ROOT, 'app', 'src'), os.path.join(ROOT, 'sdk', 'src'), os.path.join(ROOT, 'sdk', 'include')]
     # Not app/thunks.toml: it names every jump thunk and its target for tools/thunk_calls.py; a thunk is a tail call
@@ -424,10 +548,33 @@ def address_taken(gen, image, starts, bodies):
         paths = [root] if os.path.isfile(root) else [os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs
                                                       if f.endswith(('.cpp', '.h', '.hpp', '.inc', '.c', '.toml', '.txt'))]
         for path in paths:
+            # sasrt-nx (2026-11-11, port 74; its idea 37): the localized copies' own lists (tools/localize_native.py)
+            # name functions without calling them: a copy's hook runs for the same direct callers, the copy or the
+            # original. (Their calls are still hooked sub_X calls, tools/direct_calls.py: main() below counts those
+            # as calls of the original.) SASRT_LIVE_OUT_LISTS_NAMED=1: counted again. (tools/dead_ctx_defs.py reads
+            # this function too: its analysis sees the same.)
+            if (os.environ.get('SASRT_LIVE_OUT_LISTS_NAMED', '0') != '1' and
+                    os.path.normcase(os.path.abspath(path)) in COPY_LISTS):
+                continue
+            # blur-nx (2026-11-12, from sasrt-nx's finding that day): two more kinds of list name functions without
+            # hooking or calling them. app/indirect_promotions.txt names each promoted site's function and its targets:
+            # the promotion is a guarded direct call in the generated code (tools/indirect_calls.py --promote), an edge
+            # this analysis reads there, and a target is taken anyway by the data word that makes it indirect. The hand
+            # natives' *.draft.txt are the candidate lists the natives were written from (a native that exists is named
+            # in hand.txt and in its header, both still read). In Blur they alone made 216 functions "taken", 133 of
+            # them in the console race (32.5 ms a frame of CPU, sub_822BEDD0 the first), so their copies wrote back
+            # every volatile register at a return. BLUR_LIVE_OUT_LISTS_NAMED=1: counted again.
+            if os.environ.get('BLUR_LIVE_OUT_LISTS_NAMED', '0') != '1' and (
+                    os.path.normcase(os.path.abspath(path)) in (NON_HOOK_LIST, NON_HOOK_LIST_NO_CACHE) or path.endswith('.draft.txt')):
+                continue
+            if not NAMES_ALL and os.path.normcase(os.path.abspath(path)) in NATIVE_LISTS:  # ssasr-nx (loads batch M3)
+                continue
             try:
                 text = open(path, encoding='utf-8', errors='ignore').read()
             except OSError:
                 continue
+            if not NAMES_ALL:
+                text = calling_text(path, text)  # ssasr-nx (loads batch M3)
             for h in re.findall(r'(?<![0-9A-Fa-f])(8[23][0-9A-Fa-f]{6})(?![0-9A-Fa-f])', text):
                 a = int(h, 16)
                 if a in starts:
@@ -523,6 +670,31 @@ def main():
         for node in nodes:
             if node.call and not node.call[1] and node.call[0] in natives:
                 node.call = (node.call[0], True)
+    # sasrt-nx (2026-11-11, port 74; its idea 37; sasrt-nx's round A audit, finding 5): a call through the hook of a
+    # localized copy (app/src/cpu/hot/localized.txt, localized_bulk.txt) runs the copy, made from this tree's own
+    # statements of the function, or the original: it reads what the original reads and writes what it writes, less the
+    # write-backs this analysis finds dead. Such a call counts as a call of the original, for the functions nothing else
+    # names or hooks (not in `taken`: an app hook or hand native is named in its source). SASRT_LIVE_OUT_LISTS_NAMED=1:
+    # unknown, as before.
+    copies_known = 0
+    if os.environ.get('SASRT_LIVE_OUT_LISTS_NAMED', '0') != '1':
+        listed = set()
+        for path in COPY_LISTS:
+            try:
+                for line in open(path, encoding='utf-8', errors='ignore'):
+                    m = re.match(r'\s*(?:sub_)?([0-9A-Fa-f]{8})\b', line)
+                    if m:
+                        listed.add(int(m.group(1), 16))
+            except OSError:
+                pass
+        copies = {addr for addr in listed if addr in starts and addr not in taken}
+        for nodes in parsed.values():
+            for node in nodes:
+                if node.call and not node.call[1] and node.call[0] in copies:
+                    node.call = (node.call[0], True)
+                    copies_known += 1
+        print('leaf_dead_stores: %d calls through %d localized copies\' hooks counted as calls of the original' % (
+            copies_known, len(copies)))
     print('leaf_dead_stores: %d functions, %d guest instructions; %d functions have an address outside direct calls' % (
         len(parsed), sum(len(v) for v in parsed.values()), len(taken)))
     reasons = collections.Counter(r for why in taken.values() for r in why)
@@ -646,6 +818,15 @@ def main():
         else:
             why['everything live after a call site'] += 1
     print('  leaf functions: ' + ', '.join('%s %d' % kv for kv in why.most_common()))
+
+    # sasrt-nx (2026-11-11, port 74; its idea 37): the LiveOut of every function, for the copies, with the tree it
+    # belongs to (localize_native.py uses it only for that tree; not written by --check runs).
+    if not a.check:
+        import json
+        with open(LIVE_OUT_JSON + '.tmp', 'w') as f:
+            json.dump({'gen': os.path.abspath(a.gen),
+                       'live_out': {'%08X' % addr: live_out[addr] for addr in sorted(live_out)}}, f)
+        os.replace(LIVE_OUT_JSON + '.tmp', LIVE_OUT_JSON)
 
     # 4. The leaf write-backs.
     stores = dead = funcs_with = 0

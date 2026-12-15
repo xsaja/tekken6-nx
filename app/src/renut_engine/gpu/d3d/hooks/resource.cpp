@@ -24,6 +24,16 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_set>
+// ilomilo-nx (2026-11-25): ilomilo_physical_census
+#include <chrono>
+#include <map>
+#include <memory>  // port 618: std::make_shared
+#include <string>
+#include <unordered_map>
+#include <vector>
+#include <fmt/format.h>
+#include <rex/cvar.h>
+#include <rex/runtime.h>
 
 #include <rex/hook.h>
 
@@ -38,9 +48,12 @@
 #include "renut_engine/gpu/guest/guest_records.h"
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/backend/render_thread.h"
+#include "renut_engine/gpu/backend/queued.h"  // port 618: FlushDeferredVertices (f3_resolve_lock_readback)
+#include "renut_engine/gpu/guest/callbacks.h"  // port 618: RunReadyCallbacks
 #include "renut_engine/gpu/guest/resources.h"
 #include "renut_engine/gpu/render/surfaces.h"
 #include "renut_engine/gpu/render/textures.h"
+#include "renut_engine/gpu/render/resolved_va_table.h"  // port 618: GuestPixelWord
 #include "renut_engine/gpu/backend/video.h"
 
 using namespace renut::gpu;
@@ -49,13 +62,63 @@ using namespace renut::gpu;
 // memory of resources N&B's code allocated itself.
 // katamari-nx: Beautiful Katamari's XMemFree is sub_824CAB98 (the hardware-device init frees with
 // `lis r4,0xB1800000; li r3,0; bl` to it where N&B's calls sub_822089F0).
-REX_IMPORT(__imp__sub_824C6550, GameXMemFree, void(u32, u32));  // tekken6-nx: XMemFree sub_824C6550
+REX_IMPORT(__imp__sub_824C6550, GameXMemFree, void(u32, u32));  // tekken6-nx: XMemFree (Katamari sub_824CAB98)
 // The kernel's physical memory, as XPhysicalAlloc / XPhysicalFree use it.
 REX_IMPORT(__imp__MmAllocatePhysicalMemoryEx, MmAllocatePhysicalMemoryEx,
            u32(u32, u32, u32, u32, u32, u32));
 REX_IMPORT(__imp__MmFreePhysicalMemory, MmFreePhysicalMemory, void(u32, u32));
 
+// ilomilo-nx (2026-11-25, two players: guest physical memory ran out after two minutes on the menus): the live D3D
+// physical allocations by size and the game's caller (the hooked call's LR), the largest groups logged every 10 s.
+REXCVAR_DEFINE_BOOL(ilomilo_physical_census, false, "Nuts&Bolts/Debug",
+                    "Diagnostic: every 10 s, the D3D physical allocations still live, by size and the game's caller "
+                    "(a leak's caller grows)");
+
 namespace {
+
+namespace census {
+std::mutex g_mutex;
+std::unordered_map<u32, std::pair<u32, u32>> g_live;            // va -> (size, caller)
+std::map<std::pair<u32, u32>, std::pair<int64_t, uint64_t>> g_by;  // (size, caller) -> (live, made)
+int64_t g_next_ms = 0;
+
+void Add(u32 va, u32 size) {
+  // renut-ultimate (port 288's hardening): a call from a host thread (no guest context) is counted with caller 0.
+  const auto *ctx = rex::runtime::current_ppc_context();
+  const u32 caller = ctx ? u32(ctx->lr) : 0u;
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()).count();
+  std::lock_guard lock(g_mutex);
+  g_live[va] = {size, caller};
+  auto &group = g_by[{size, caller}];
+  ++group.first;
+  ++group.second;
+  if (now < g_next_ms)
+    return;
+  g_next_ms = now + 10000;
+  std::vector<std::pair<std::pair<u32, u32>, std::pair<int64_t, uint64_t>>> groups(g_by.begin(), g_by.end());
+  std::sort(groups.begin(), groups.end(), [](const auto &a, const auto &b) {
+    return int64_t(a.first.first) * a.second.first > int64_t(b.first.first) * b.second.first;
+  });
+  uint64_t total = 0;
+  for (const auto &[va_, item] : g_live)
+    total += item.first;
+  std::string line;
+  for (size_t i = 0; i < groups.size() && i < 8; ++i)
+    line += fmt::format("{}{} B from {:08X}: {} live ({} made)", i ? "; " : "", groups[i].first.first,
+                        groups[i].first.second, groups[i].second.first, groups[i].second.second);
+  RGPU_INFO("[physical census] {} live, {:.1f} MB: {}", g_live.size(), total / 1048576.0, line);
+}
+
+void Remove(u32 va) {
+  std::lock_guard lock(g_mutex);
+  const auto it = g_live.find(va);
+  if (it == g_live.end())
+    return;
+  --g_by[it->second].first;
+  g_live.erase(it);
+}
+}  // namespace census
 
 constexpr u32 kAllocPhysical = 0xB1800000u;  // XMemFree attributes of resource data
 constexpr u32 kAllocHeader = 0x24800000u;    // ... of resource headers
@@ -75,11 +138,14 @@ u32 AllocHeader(u32 size) {
   std::memset(host, 0, size);
   const u32 va = REX_KERNEL_MEMORY()->HostToGuestVirtual(host);
   std::lock_guard lock(g_owned_mutex);
-  g_owned_headers.insert(va);
+  if (g_owned_headers.insert(va).second)
+    records::MarkOwned(va, true);  // rr6-nx (2026-11-08, rr6_records_lockfree)
   return va;
 }
 
 bool OwnsHeader(u32 va) {
+  if (const int fast = records::OwnedFast(va); fast >= 0)  // rr6-nx (2026-11-08, rr6_records_lockfree)
+    return fast != 0;
   std::lock_guard lock(g_owned_mutex);
   return g_owned_headers.count(va) != 0;
 }
@@ -89,6 +155,7 @@ void FreeHeader(u32 va) {
     std::lock_guard lock(g_owned_mutex);
     if (!g_owned_headers.erase(va))
       return;
+    records::MarkOwned(va, false);  // rr6-nx (2026-11-08, rr6_records_lockfree)
   }
   records::FreeRaw(GuestPtr<void>(va));
 }
@@ -96,7 +163,10 @@ void FreeHeader(u32 va) {
 // Resource data: XMemAlloc's physical path for its attributes (0x822346A8:
 // the alignment from bits 24-27, the protection from bits 28-29), then
 // XPhysicalAlloc (0x826F1FB8), which asks the kernel. 0 on failure.
-constexpr u32 kGameNoLargePagesVa = 0x8297EB78;  // XPhysicalAlloc drops MEM_LARGE_PAGES while set (katamari-nx: 0x82DA3778->0x8315DFE0) (tekken6-nx: XPhysicalAlloc sub_824B29B0)
+// PORTS (pgr4-nx's note with ports 575-578): kGameNoLargePagesVa and kHiZOwnerVa below are Beautiful Katamari's data
+// addresses. Move them with the game's hooks (pgr4-nx: 0x82C8A81C and 0x82C8B0C4, from its XPhysicalAlloc and its
+// CreateSurface / D3DResource_Destroy); left as they are, the renderer reads and writes words of another game's memory.
+constexpr u32 kGameNoLargePagesVa = 0x8297EB78;  // XPhysicalAlloc drops MEM_LARGE_PAGES while set (katamari-nx: 0x82DA3778->0x8315DFE0) (tekken6-nx: Tekken\'s XPhysicalAlloc flag)
 
 u32 AllocPhysical(u32 size, u32 attributes) {
   static constexpr u32 kAlignment[16] = {4,    4,    4,     8,     16,    32,     64,     128,
@@ -110,18 +180,22 @@ u32 AllocPhysical(u32 size, u32 attributes) {
   const u32 va = MmAllocatePhysicalMemoryEx(0, size, protect, 0, ~0u, kAlignment[(attributes >> 24) & 0xF]);
   if (!va)
     RGPU_ERROR("D3D: {} bytes of physical memory not available", size);
+  else if (REXCVAR_GET(ilomilo_physical_census))
+    census::Add(va, size);
   return va;
 }
 
 // XPhysicalFree (0x826F2048).
 void FreePhysical(u32 va) {
+  if (va && REXCVAR_GET(ilomilo_physical_census))
+    census::Remove(va);
   if (va)
     MmFreePhysicalMemory(0, va);
 }
 
 // The GPU format table (word_82005200): per D3D format low 6 bits, bits per
 // pixel in the low byte, flags in the high one.
-constexpr u32 kFormatTable = 0x82092B00;  // katamari-nx: 0x82005200->0x820FA9D0 (tekken6-nx: format table)
+constexpr u32 kFormatTable = 0x82092B00;  // katamari-nx: 0x82005200->0x820FA9D0 (tekken6-nx: Tekken\'s format table)
 
 u16 FormatTableEntry(u32 format) {
   const auto *table = GuestPtr<const be_u16>(kFormatTable);
@@ -650,6 +724,8 @@ u32 LockResource(u32 resource, u32 mip_lock, u32 base_address, u32 mip_address, 
       RGPU_INFO("[katamari] texture lock: resource {:08X} type {} address {:08X} size {} flags {:X}", resource,
                 common & 0xF, address, size, flags);
   }
+  if ((common & 0xF) == 3 || (common & 0xF) == 4)
+    NoteTextureLockRange(resource, address, size);  // port 407: a tiled texture it overlaps is hashed whole
   u32 fenced = resource;
   if ((common & 0xF) == 4 && (common & 0x40000000u) && u32(r[6]))
     fenced = r[6];  // a texture level: its texture
@@ -710,12 +786,101 @@ u32 D3DIndexBuffer_Lock_hook(u32 buffer, u32 /*offset*/, u32 /*size*/, u32 flags
   return LockResource(buffer, 0, base, 0, base, LoadU32(buffer + 0x1C), flags | 2);
 }
 
+// Port 618 (f3-nx v1.0.0 / v1.0.1, YottaImoto/F3NX 5c276b60, its resource.cpp; the save thumbnails; f3_resolve_lock_readback,
+// textures.cpp, off): Fallout 3 resolves the frame into its "Screenshot RT" texture and locks the texture's surface
+// (D3DSurface_LockRect) to read the pixels on the CPU: the save's thumbnail. Renut keeps a resolve on the host, so the CPU
+// read what the memory held before (noise). A lock of the base level of a 32-bit 2D texture a resolve has written now
+// reads its texels back into guest memory first (ReadResolvedTextureLocked, after the work queued before the lock), in the
+// texture's layout (tiled or linear) and byte order, as the 360's resolve would have written them. Only the addresses
+// resolves wrote are looked at (MaybeResolvedTextureVa); each resolve is read back once. Hardened: no write outside the
+// level's bytes (GetTextureDataSizes) or past the guest's physical memory; a lock while a command buffer is recorded or the
+// renderer is not up reads nothing back.
+void ReadBackResolvedForLock(u32 texture) {
+  if (!ResolveLockReadbackOn() || !MaybeResolvedTextureVa(texture))
+    return;
+  const auto *header = GuestPtr<const d3d::BaseTexture>(texture);
+  if (!header || FormatBitsPerPixel(LoadU32(texture + 0x20)) != 32)
+    return;
+  const TextureFetch fetch = TextureFetch::FromHeader(header->Format);
+  if (fetch.Dimension() != TextureDimension::Tex2D)
+    return;
+  u32 width = 0, height = 0, depth = 0;
+  fetch.Size(width, height, depth);
+  if (!width || !height || width > 2048 || height > 2048)
+    return;
+  const TextureLevelLayout layout = GetTextureLevelLayout(fetch, 0);
+  if (layout.in_tail || !layout.pitch_texels || layout.pitch_texels < width)
+    return;
+  u32 base_bytes = 0, mip_bytes = 0;
+  GetTextureDataSizes(fetch, base_bytes, mip_bytes);
+  const u32 physical = (layout.page << 12) + layout.offset;
+  if (layout.offset >= base_bytes || uint64_t(physical) + (base_bytes - layout.offset) > 0x20000000ull)
+    return;
+  const u32 level_bytes = base_bytes - layout.offset;
+  auto *dest = GuestPhysicalPtr<u8>(physical);
+  auto &s = State();
+  const u32 device = native::GlobalDevice();
+  if (!dest || !s.host_ready || s.shutting_down.load(std::memory_order_acquire) ||
+      (device && IsRecordingCommandBuffer(device)))
+    return;
+  // After the draws and the resolve queued before the lock.
+  if (device)
+    FlushDeferredVertices(device);
+  RunReadyCallbacks();
+  struct Readback {
+    u32 texture = 0, width = 0, height = 0;
+    std::vector<u32> words;
+    bool done = false;
+  };
+  auto readback = std::make_shared<Readback>();
+  readback->texture = texture;
+  readback->width = width;
+  readback->height = height;
+  render_thread::Queue([readback] {
+    readback->done = ReadResolvedTextureLocked(readback->texture, readback->width, readback->height, readback->words);
+  });
+  render_thread::Drain();
+  // Once per resolve: its next resolve notes it again (a texture freed and its address reused is not read back for a
+  // resolve of the old one).
+  ForgetResolvedTextureVa(texture);
+  if (!readback->done || readback->words.size() < size_t(readback->width) * readback->height) {
+    static std::atomic<uint32_t> failed{0};
+    if (failed.fetch_add(1, std::memory_order_relaxed) < 8)
+      RGPU_INFO("[thumbnail] resolved texture {:08X} ({}x{}) not read back: no readable host texture for it "
+                "(f3_resolve_lock_readback)", texture, width, height);
+    return;
+  }
+  // The words are the bytes FF RR GG BB: the guest pixel as an 8in32 texture holds it; stored in the texture's own byte
+  // order (resolved_va_table.h GuestPixelWord).
+  const u32 endian = fetch.Endian();
+  const bool tiled = fetch.Tiled();
+  uint32_t outside = 0;
+  for (u32 y = 0; y < readback->height; ++y) {
+    for (u32 x = 0; x < readback->width; ++x) {
+      const u32 v = thumbnail::GuestPixelWord(readback->words[size_t(y) * readback->width + x], endian);
+      const u32 at = tiled ? TiledOffset2D(x, y, layout.pitch_texels, 2) : (y * layout.pitch_texels + x) * 4u;
+      if (uint64_t(at) + 4 > level_bytes) {
+        ++outside;
+        continue;
+      }
+      std::memcpy(dest + at, &v, 4);
+    }
+  }
+  static std::atomic<uint32_t> logged{0};
+  if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+    RGPU_INFO("[thumbnail] resolved texture {:08X} read back for a CPU lock: {}x{} ({}, pitch {}, endian {}), first "
+              "pixel {:08X}, {} pixels outside the level skipped (f3_resolve_lock_readback)", texture, readback->width,
+              readback->height, tiled ? "tiled" : "linear", layout.pitch_texels, endian, readback->words[0], outside);
+}
+
 // D3D::LockSurface(D3DBaseTexture*, ArrayIndex, Level, Flags, DWORD *pAddress,
 //     DWORD *pRowPitch, DWORD *pSliceBytes, DWORD *pTailOffset) [0x8263E420]:
 // the row pitch reported is per row of blocks. (The first release had an
 // unused 0 second argument, which TU3's build dropped.)
 void LockSurface(u32 texture, u32 slice, u32 level, u32 flags, u32 &address, u32 &row_pitch,
                  u32 &slice_bytes, u32 &tail_offset) {
+  if (level == 0 && slice == 0)
+    ReadBackResolvedForLock(texture);  // port 618 (f3_resolve_lock_readback, off: nothing)
   const Subresource sub = SubresourceLayout(texture, slice, level);
   const u32 dword1 = LoadU32(texture + 0x20);
   u32 block_width, block_height;
@@ -775,6 +940,28 @@ void D3D_Lock3DSurface_hook(u32 texture, u32 level, mapped_u32 locked_box, mappe
   }
 }
 
+// ilomilo-nx (2026-11-24; renut-ultimate port 287): the forms of a later XDK, which keep the first release's unused
+// second argument (docs/xdk-notes.md: there at 11164, 20209 and 21250). Not bound here (Katamari's XDK 2.0.5632 has
+// the base's forms); a port at such an XDK binds these at the three functions' addresses in place of the base's hooks
+// (BANJO_RENUT_HOOK(sub_<address>, LockResource_unused_hook), and the two surface locks), after checking the registers
+// each reads (tools/arg_regs_compare.py). ilomilo's (XDK 2.0.20209): D3D_Lock2DSurface reads r3 and r5-r9 (r4 unused)
+// and calls D3D_LockSurface with (texture, r4, slice r5, level r6, flags r7, the four outputs r8-r10 and +84 on the
+// stack); D3D_LockResource reads r3-r10, one more than the base's form. Lock3DSurface keeps the base's form (it calls
+// LockSurface with 0, 0 for the unused argument and the slice).
+[[maybe_unused]] u32 LockResource_unused_hook(u32 resource, u32 /*unused*/, u32 type, u32 mip_lock, u32 base_address,
+                                              u32 mip_address, u32 address, u32 size, u32 flags, u32 cache_flags) {
+  return LockResource_hook(resource, type, mip_lock, base_address, mip_address, address, size, flags, cache_flags);
+}
+[[maybe_unused]] void D3D_LockSurface_unused_hook(u32 texture, u32 /*unused*/, u32 slice, u32 level, u32 flags,
+                                                  mapped_u32 address, mapped_u32 row_pitch, mapped_u32 slice_bytes,
+                                                  mapped_u32 tail_offset) {
+  D3D_LockSurface_hook(texture, slice, level, flags, address, row_pitch, slice_bytes, tail_offset);
+}
+[[maybe_unused]] void D3D_Lock2DSurface_unused_hook(u32 texture, u32 /*unused*/, u32 slice, u32 level,
+                                                    mapped_u32 locked_rect, mapped_u32 rect, u32 flags) {
+  D3D_Lock2DSurface_hook(texture, slice, level, locked_rect, rect, flags);
+}
+
 // The lock entry points, which only pick the texture, slice and level.
 void D3DArrayTexture_LockRect_hook(u32 texture, u32 slice, u32 level, mapped_u32 locked_rect,
                                    mapped_u32 rect, u32 flags) {  // 0x8263E958
@@ -783,22 +970,6 @@ void D3DArrayTexture_LockRect_hook(u32 texture, u32 slice, u32 level, mapped_u32
 void D3DLineTexture_LockRect_hook(u32 texture, u32 level, mapped_u32 locked_rect, mapped_u32 rect,
                                   u32 flags) {  // 0x8263EA50
   D3D_Lock2DSurface_hook(texture, 0, level, locked_rect, rect, flags);
-}
-
-// tekken6-nx: XDK 2.0.8276 keeps a second argument N&B's title update dropped (a fence-table selector: nonzero sets
-// flags |= 2 and reads the fence from device +23996). Renut does not fence its locks, so it is dropped here and the
-// rest is N&B's form, one register later.
-u32 LockResource_hook_tekken(u32 resource, u32 /*extra*/, u32 type, u32 mip_lock, u32 base_address, u32 mip_address,
-                             u32 address, u32 size, u32 flags, u32 cache_flags) {
-  return LockResource_hook(resource, type, mip_lock, base_address, mip_address, address, size, flags, cache_flags);
-}
-void D3D_LockSurface_hook_tekken(u32 texture, u32 /*extra*/, u32 slice, u32 level, u32 flags, mapped_u32 address,
-                                 mapped_u32 row_pitch, mapped_u32 slice_bytes, mapped_u32 tail_offset) {
-  D3D_LockSurface_hook(texture, slice, level, flags, address, row_pitch, slice_bytes, tail_offset);
-}
-void D3D_Lock2DSurface_hook_tekken(u32 texture, u32 /*extra*/, u32 slice, u32 level, mapped_u32 locked_rect,
-                                   mapped_u32 rect, u32 flags) {
-  D3D_Lock2DSurface_hook(texture, slice, level, locked_rect, rect, flags);
 }
 void D3DSurface_LockRect_hook(u32 surface, mapped_u32 locked_rect, mapped_u32 rect,
                               u32 flags) {  // 0x8263ECF0: a texture level's surface
@@ -826,7 +997,11 @@ void D3D_UnlockResource_hook(u32 resource, u32 /*base_address*/, u32 mip_address
     if (mip_address && LoadU32(resource + 0x18) != 0xFFFF0000u)
       StoreU32(resource + 0x18, 0xFFFF0000u);
   }
-  NoteTextureUnlocked(resource);
+  // Port 459 (2026-11-30; a sweep of the tree for hot-path costs): port 407's lock-range scan only for a texture or a
+  // surface (the types LockResource notes ranges for); every unlock is noted for the textures' check as before.
+  const auto *r = GuestPtr<const be_u32>(resource);
+  const u32 type = r ? u32(r[0]) & 0xF : 0u;
+  NoteTextureUnlocked(resource, type == 3 || type == 4);
 }
 
 // void D3DVertexBuffer_Unlock(D3DVertexBuffer*) [0x8263D638]
@@ -927,6 +1102,7 @@ void D3DResource_Destroy_hook(u32 resource) {
       ReleaseHostTextureLocked(resource);
       ReleaseGuestShaderLocked(resource);
     });
+    ForgetInPlaceShader(resource);  // blur-nx (2026-11-13, #13's fix): after the item above is queued
     DestroyGuestResource(resource);
     return;
   }
@@ -1725,48 +1901,48 @@ u32 AddRefResource(u32 resource) {
 
 } // namespace renut::gpu::native
 
-BANJO_RENUT_HOOK(sub_824DFB08, D3DDevice_CreateSurface_hook);  // D3DDevice_CreateSurface  // katamari-nx: N&B sub_8263EB88, D3DDevice_CreateSurface: InitializePresentationParameters calls it twice for the auto surfaces, as N&B's; sig 0.61/0.41 (tekken6-nx: hook at Tekken sub_824DFB08 (katamari sub_824D23F8))
-BANJO_RENUT_HOOK(sub_824D65A8, D3DResource_Destroy_hook);  // D3DResource_Destroy  // katamari-nx: N&B sub_821D7A00, D3DResource_Destroy: HiZ owner 0x8315E830 (N&B 0x82E108A0), VdGlobalDevice record 0x82000750; sig 0.59/0.33 (tekken6-nx: hook at Tekken sub_824D65A8 (katamari sub_824DB028))
-BANJO_RENUT_HOOK(sub_824D58E8, D3D_UnlockResource_hook);  // D3D_UnlockResource  // katamari-nx: N&B sub_8263D360, D3D_UnlockResource: sig 0.61/0.26 (tekken6-nx: hook at Tekken sub_824D58E8 (katamari sub_824DB448))
-BANJO_RENUT_HOOK(sub_824D5C90, D3DVertexBuffer_Unlock_hook);  // D3DVertexBuffer_Unlock  // katamari-nx: N&B sub_8263D638, signature 1.00 (next 0.72) (tekken6-nx: hook at Tekken sub_824D5C90 (katamari sub_824DB7B0))
-BANJO_RENUT_UNHOOKED_HOOK(sub_824D0700, D3DSurface_UnlockRect_hook);  // D3DSurface_UnlockRect  // katamari-nx: N&B sub_8263ED78, signature 1.00 (next 0.81) (tekken6-nx: not in Tekken, unhooked (katamari sub_824D0700))
-BANJO_RENUT_HOOK(sub_824D67C8, LockResource_hook_tekken);  // D3D_LockResource  // katamari-nx: N&B sub_8263D060, D3D_LockResource: VdGlobalDevice record 0x82000750 twice (N&B 0x820007F8); sig 0.65/0.30 (tekken6-nx: hook at Tekken sub_824D67C8 (katamari sub_824DB210))
-BANJO_RENUT_HOOK(sub_824D6B90, D3DVertexBuffer_Lock_hook);  // D3DVertexBuffer_Lock  // katamari-nx: N&B sub_8263D5E8, signature 0.94 (next 0.60) (tekken6-nx: hook at Tekken sub_824D6B90 (katamari sub_824DB760))
-BANJO_RENUT_HOOK(sub_824D6BE0, D3DIndexBuffer_Lock_hook);  // D3DIndexBuffer_Lock  // katamari-nx: N&B sub_8263D6F8, signature 0.89 (next 0.64) (tekken6-nx: hook at Tekken sub_824D6BE0 (katamari sub_824DB870))
-BANJO_RENUT_HOOK(sub_824DF2E8, D3D_LockSurface_hook_tekken);  // D3D_LockSurface  // katamari-nx: N&B sub_8263E420, signature 0.92 (next 0.32) (tekken6-nx: hook at Tekken sub_824DF2E8 (katamari sub_824D1918))
-BANJO_RENUT_HOOK(sub_824DF3C0, D3D_Lock2DSurface_hook_tekken);  // D3D_Lock2DSurface  // katamari-nx: N&B sub_8263E4E0, signature 0.89 (next 0.73) (tekken6-nx: hook at Tekken sub_824DF3C0 (katamari sub_824D19E0))
-BANJO_RENUT_UNHOOKED_HOOK(sub_824D1A70, D3D_Lock3DSurface_hook);  // D3D_Lock3DSurface  // katamari-nx: N&B sub_8263E570, signature 0.91 (next 0.73) (tekken6-nx: not in Tekken, unhooked (katamari sub_824D1A70))
+BANJO_RENUT_HOOK(sub_824DFB08, D3DDevice_CreateSurface_hook);  // D3DDevice_CreateSurface  // katamari-nx: N&B sub_8263EB88, D3DDevice_CreateSurface: InitializePresentationParameters calls it twice for the auto surfaces, as N&B's; sig 0.61/0.41 (tekken6-nx: Tekken sub_824DFB08, from katamari sub_824D23F8)
+BANJO_RENUT_HOOK(sub_824D65A8, D3DResource_Destroy_hook);  // D3DResource_Destroy  // katamari-nx: N&B sub_821D7A00, D3DResource_Destroy: HiZ owner 0x8315E830 (N&B 0x82E108A0), VdGlobalDevice record 0x82000750; sig 0.59/0.33 (tekken6-nx: Tekken sub_824D65A8, from katamari sub_824DB028)
+BANJO_RENUT_HOOK(sub_824D58E8, D3D_UnlockResource_hook);  // D3D_UnlockResource  // katamari-nx: N&B sub_8263D360, D3D_UnlockResource: sig 0.61/0.26 (tekken6-nx: Tekken sub_824D58E8, from katamari sub_824DB448)
+BANJO_RENUT_HOOK(sub_824D5C90, D3DVertexBuffer_Unlock_hook);  // D3DVertexBuffer_Unlock  // katamari-nx: N&B sub_8263D638, signature 1.00 (next 0.72) (tekken6-nx: Tekken sub_824D5C90, from katamari sub_824DB7B0)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D0700, D3DSurface_UnlockRect_hook);  // D3DSurface_UnlockRect  // katamari-nx: N&B sub_8263ED78, signature 1.00 (next 0.81) (tekken6-nx: not hooked in Tekken 6, from katamari sub_824D0700)
+BANJO_RENUT_HOOK(sub_824D67C8, LockResource_unused_hook);  // D3D_LockResource  // katamari-nx: N&B sub_8263D060, D3D_LockResource: VdGlobalDevice record 0x82000750 twice (N&B 0x820007F8); sig 0.65/0.30 (tekken6-nx: Tekken sub_824D67C8, from katamari sub_824DB210)
+BANJO_RENUT_HOOK(sub_824D6B90, D3DVertexBuffer_Lock_hook);  // D3DVertexBuffer_Lock  // katamari-nx: N&B sub_8263D5E8, signature 0.94 (next 0.60) (tekken6-nx: Tekken sub_824D6B90, from katamari sub_824DB760)
+BANJO_RENUT_HOOK(sub_824D6BE0, D3DIndexBuffer_Lock_hook);  // D3DIndexBuffer_Lock  // katamari-nx: N&B sub_8263D6F8, signature 0.89 (next 0.64) (tekken6-nx: Tekken sub_824D6BE0, from katamari sub_824DB870)
+BANJO_RENUT_HOOK(sub_824DF2E8, D3D_LockSurface_unused_hook);  // D3D_LockSurface  // katamari-nx: N&B sub_8263E420, signature 0.92 (next 0.32) (tekken6-nx: Tekken sub_824DF2E8, from katamari sub_824D1918)
+BANJO_RENUT_HOOK(sub_824DF3C0, D3D_Lock2DSurface_unused_hook);  // D3D_Lock2DSurface  // katamari-nx: N&B sub_8263E4E0, signature 0.89 (next 0.73) (tekken6-nx: Tekken sub_824DF3C0, from katamari sub_824D19E0)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D1A70, D3D_Lock3DSurface_hook);  // D3D_Lock3DSurface  // katamari-nx: N&B sub_8263E570, signature 0.91 (next 0.73) (tekken6-nx: not hooked in Tekken 6, from katamari sub_824D1A70)
 BANJO_RENUT_UNHOOKED_HOOK(sub_8263E958, D3DArrayTexture_LockRect_hook);  // D3DArrayTexture_LockRect  // katamari-nx: not hooked (D3DArrayTexture_LockRect: a one-instruction thunk, not identifiable by signature)
-BANJO_RENUT_HOOK(sub_824DF9C8, D3DLineTexture_LockRect_hook);  // D3DLineTexture_LockRect  // katamari-nx: N&B sub_8263EA50, signature 1.00 (next 0.67) (tekken6-nx: hook at Tekken sub_824DF9C8 (katamari sub_824D2148))
-BANJO_RENUT_UNHOOKED_HOOK(sub_824D25B8, D3DSurface_LockRect_hook);  // D3DSurface_LockRect  // katamari-nx: N&B sub_8263ECF0, signature 1.00 (next 0.86) (tekken6-nx: not in Tekken, unhooked (katamari sub_824D25B8))
-BANJO_RENUT_UNHOOKED_HOOK(sub_824D2620, D3DVolume_LockBox_hook);  // D3DVolume_LockBox  // katamari-nx: N&B sub_8263ED58, signature 1.00 (next 0.86) (tekken6-nx: not in Tekken, unhooked (katamari sub_824D2620))
+BANJO_RENUT_HOOK(sub_824DF9C8, D3DLineTexture_LockRect_hook);  // D3DLineTexture_LockRect  // katamari-nx: N&B sub_8263EA50, signature 1.00 (next 0.67) (tekken6-nx: Tekken sub_824DF9C8, from katamari sub_824D2148)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D25B8, D3DSurface_LockRect_hook);  // D3DSurface_LockRect  // katamari-nx: N&B sub_8263ECF0, signature 1.00 (next 0.86) (tekken6-nx: not hooked in Tekken 6, from katamari sub_824D25B8)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D2620, D3DVolume_LockBox_hook);  // D3DVolume_LockBox  // katamari-nx: N&B sub_8263ED58, signature 1.00 (next 0.86) (tekken6-nx: not hooked in Tekken 6, from katamari sub_824D2620)
 BANJO_RENUT_UNHOOKED_HOOK(sub_8263EA48, D3D_Lock3DSurface_hook);  // D3D_Lock3DSurface_Thunk  // katamari-nx: not hooked (D3D_Lock3DSurface_Thunk: as above)
-BANJO_RENUT_HOOK(sub_824D5B50, D3DResource_AddRef_hook);  // D3DResource_AddRef  // katamari-nx: N&B sub_821D7DB0, signature 1.00 (next 0.78) (tekken6-nx: hook at Tekken sub_824D5B50 (katamari sub_824DB550))
-BANJO_RENUT_HOOK(sub_824D6B10, D3DResource_Release_hook);  // D3DResource_Release  // katamari-nx: N&B sub_821D7C20, signature 1.00 (next 0.78) (tekken6-nx: hook at Tekken sub_824D6B10 (katamari sub_824DB5C8))
-BANJO_RENUT_HOOK(sub_824D5858, D3DResource_GetType_hook);  // D3DResource_GetType  // katamari-nx: N&B sub_821D7630, signature 1.00 (next 0.25) (tekken6-nx: hook at Tekken sub_824D5858 (katamari sub_824DAF98))
-BANJO_RENUT_HOOK(sub_824DFC40, D3DSurface_GetDesc_hook);  // D3DSurface_GetDesc  // katamari-nx: N&B sub_821D77C0, signature 1.00 (next 0.43) (tekken6-nx: hook at Tekken sub_824DFC40 (katamari sub_824D2520))
-BANJO_RENUT_UNHOOKED_HOOK(sub_824D25D8, D3DVolume_GetDesc_hook);  // D3DVolume_GetDesc  // katamari-nx: N&B sub_8263ED10, signature 1.00 (next 0.67) (tekken6-nx: not in Tekken, unhooked (katamari sub_824D25D8))
-BANJO_RENUT_HOOK(sub_824DED00, Get2DSurfaceDesc);  // D3D_Get2DSurfaceDesc  // katamari-nx: N&B sub_821D76C0, D3D_Get2DSurfaceDesc: sig 1.00 (the 3D form takes sub_824D1358 at 1.00) (tekken6-nx: hook at Tekken sub_824DED00 (katamari sub_824D1258))
+BANJO_RENUT_HOOK(sub_824D5B50, D3DResource_AddRef_hook);  // D3DResource_AddRef  // katamari-nx: N&B sub_821D7DB0, signature 1.00 (next 0.78) (tekken6-nx: Tekken sub_824D5B50, from katamari sub_824DB550)
+BANJO_RENUT_HOOK(sub_824D6B10, D3DResource_Release_hook);  // D3DResource_Release  // katamari-nx: N&B sub_821D7C20, signature 1.00 (next 0.78) (tekken6-nx: Tekken sub_824D6B10, from katamari sub_824DB5C8)
+BANJO_RENUT_HOOK(sub_824D5858, D3DResource_GetType_hook);  // D3DResource_GetType  // katamari-nx: N&B sub_821D7630, signature 1.00 (next 0.25) (tekken6-nx: Tekken sub_824D5858, from katamari sub_824DAF98)
+BANJO_RENUT_HOOK(sub_824DFC40, D3DSurface_GetDesc_hook);  // D3DSurface_GetDesc  // katamari-nx: N&B sub_821D77C0, signature 1.00 (next 0.43) (tekken6-nx: Tekken sub_824DFC40, from katamari sub_824D2520)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D25D8, D3DVolume_GetDesc_hook);  // D3DVolume_GetDesc  // katamari-nx: N&B sub_8263ED10, signature 1.00 (next 0.67) (tekken6-nx: not hooked in Tekken 6, from katamari sub_824D25D8)
+BANJO_RENUT_HOOK(sub_824DED00, Get2DSurfaceDesc);  // D3D_Get2DSurfaceDesc  // katamari-nx: N&B sub_821D76C0, D3D_Get2DSurfaceDesc: sig 1.00 (the 3D form takes sub_824D1358 at 1.00) (tekken6-nx: Tekken sub_824DED00, from katamari sub_824D1258)
 BANJO_RENUT_UNHOOKED_HOOK(sub_8263E970, Get2DSurfaceDesc);  // D3D_Get2DSurfaceDesc_Thunk  // katamari-nx: not hooked (D3D_Get2DSurfaceDesc_Thunk: as above)
-BANJO_RENUT_UNHOOKED_HOOK(sub_824D1358, Get3DSurfaceDesc);  // D3D_Get3DSurfaceDesc  // katamari-nx: N&B sub_8263DEA0, D3D_Get3DSurfaceDesc: sig 1.00 (tekken6-nx: not in Tekken, unhooked (katamari sub_824D1358))
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D1358, Get3DSurfaceDesc);  // D3D_Get3DSurfaceDesc  // katamari-nx: N&B sub_8263DEA0, D3D_Get3DSurfaceDesc: sig 1.00 (tekken6-nx: not hooked in Tekken 6, from katamari sub_824D1358)
 BANJO_RENUT_UNHOOKED_HOOK(sub_8263E978, Get3DSurfaceDesc);  // D3D_Get3DSurfaceDesc_Thunk  // katamari-nx: not hooked (D3D_Get3DSurfaceDesc_Thunk: as above)
-BANJO_RENUT_HOOK(sub_824DE930, LevelLayout_hook);  // D3D_GetLevelLayout  // katamari-nx: N&B sub_821D7260, signature 0.80 (next 0.43) (tekken6-nx: hook at Tekken sub_824DE930 (katamari sub_824D0E90))
-BANJO_RENUT_HOOK(sub_824DEE00, SubresourceLayout_hook);  // D3D_GetSubresourceLayout  // katamari-nx: N&B sub_8263DFA0, signature 0.88 (next 0.43) (tekken6-nx: hook at Tekken sub_824DEE00 (katamari sub_824D1458))
-BANJO_RENUT_HOOK(sub_824DF9B8, D3DBaseTexture_GetLevelCount_hook);  // D3DBaseTexture_GetLevelCount  // katamari-nx: N&B sub_821BF500, signature 1.00 (next 0.46) (tekken6-nx: hook at Tekken sub_824DF9B8 (katamari sub_824D2080))
+BANJO_RENUT_HOOK(sub_824DE930, LevelLayout_hook);  // D3D_GetLevelLayout  // katamari-nx: N&B sub_821D7260, signature 0.80 (next 0.43) (tekken6-nx: Tekken sub_824DE930, from katamari sub_824D0E90)
+BANJO_RENUT_HOOK(sub_824DEE00, SubresourceLayout_hook);  // D3D_GetSubresourceLayout  // katamari-nx: N&B sub_8263DFA0, signature 0.88 (next 0.43) (tekken6-nx: Tekken sub_824DEE00, from katamari sub_824D1458)
+BANJO_RENUT_HOOK(sub_824DF9B8, D3DBaseTexture_GetLevelCount_hook);  // D3DBaseTexture_GetLevelCount  // katamari-nx: N&B sub_821BF500, signature 1.00 (next 0.46) (tekken6-nx: Tekken sub_824DF9B8, from katamari sub_824D2080)
 BANJO_RENUT_UNHOOKED_HOOK(sub_8263E960, D3DArrayTexture_GetArraySize_hook);  // D3DArrayTexture_GetArraySize  // katamari-nx: not hooked (D3DArrayTexture_GetArraySize: no counterpart (sig 0.33))
-BANJO_RENUT_HOOK(sub_824DE1A0, D3DArrayTexture_UnlockRect_hook);  // D3DArrayTexture_UnlockRect  // katamari-nx: N&B sub_8263E888, signature 1.00 (next 0.81) (tekken6-nx: hook at Tekken sub_824DE1A0 (katamari sub_824D06E8))
-BANJO_RENUT_HOOK(sub_824D5D50, D3DConstantBuffer_Unlock_hook);  // D3DConstantBuffer_Unlock  // katamari-nx: N&B sub_82237D70, signature 1.00 (next 0.72) (tekken6-nx: hook at Tekken sub_824D5D50 (katamari sub_824DB8B8))
-BANJO_RENUT_UNHOOKED_HOOK(sub_824D2090, D3DTexture_GetSurfaceLevel_hook);  // D3DTexture_GetSurfaceLevel  // katamari-nx: N&B sub_821D7E28, D3DTexture_GetSurfaceLevel: (texture, level, out), frame 176; the three getters read in the image (tekken6-nx: not in Tekken, unhooked (katamari sub_824D2090))
-BANJO_RENUT_UNHOOKED_HOOK(sub_824D2160, D3DCubeTexture_GetCubeMapSurface_hook);  // D3DCubeTexture_GetCubeMapSurface  // katamari-nx: N&B sub_8263E8A0, D3DCubeTexture_GetCubeMapSurface: keeps a third argument (mr r28,r5: the face), frame 192 (tekken6-nx: not in Tekken, unhooked (katamari sub_824D2160))
-BANJO_RENUT_UNHOOKED_HOOK(sub_824D2228, D3DVolumeTexture_GetVolumeLevel_hook);  // D3DVolumeTexture_GetVolumeLevel  // katamari-nx: N&B sub_8263E980, D3DVolumeTexture_GetVolumeLevel: sig 0.75/0.65, the third of the three (tekken6-nx: not in Tekken, unhooked (katamari sub_824D2228))
-BANJO_RENUT_HOOK(sub_824D5BC8, D3DDevice_CreateVertexBuffer_hook);  // D3DDevice_CreateVertexBuffer  // katamari-nx: N&B sub_8263D520, signature 0.89 (next 0.64) (tekken6-nx: hook at Tekken sub_824D5BC8 (katamari sub_824DB698))
-BANJO_RENUT_HOOK(sub_824D5CA0, D3DDevice_CreateIndexBuffer_hook);  // D3DDevice_CreateIndexBuffer  // katamari-nx: N&B sub_8263D648, signature 0.88 (next 0.64) (tekken6-nx: hook at Tekken sub_824D5CA0 (katamari sub_824DB7C0))
-BANJO_RENUT_HOOK(sub_824DF9E8, D3DDevice_CreateTexture_hook);  // D3DDevice_CreateTexture  // katamari-nx: N&B sub_8263EA68, signature 0.89 (next 0.38) (tekken6-nx: hook at Tekken sub_824DF9E8 (katamari sub_824D22D8))
-BANJO_RENUT_HOOK(sub_824DF450, SetTextureHeader_hook);  // D3D_SetTextureHeader  // katamari-nx: N&B sub_8225C878, signature 0.91 (next 0.25) (tekken6-nx: hook at Tekken sub_824DF450 (katamari sub_824D1B18))
-BANJO_RENUT_HOOK(sub_824DE468, FindTextureSize_hook);  // D3D_FindTextureSize  // katamari-nx: N&B sub_82255DC0, signature 0.98 (next 0.45) (tekken6-nx: hook at Tekken sub_824DE468 (katamari sub_824D09C8))
-BANJO_RENUT_HOOK(sub_824DE2C0, GetMaxMipLevels_hook);  // D3D_GetMaxMipLevels  // katamari-nx: N&B sub_8263DC20, signature 1.00 (next 0.21) (tekken6-nx: hook at Tekken sub_824DE2C0 (katamari sub_824D0820))
-BANJO_RENUT_HOOK(sub_824DE068, GetTextureDimensions_hook);  // D3D_GetTextureDimensions  // katamari-nx: N&B sub_821D7010, signature 1.00 (next 0.23) (tekken6-nx: hook at Tekken sub_824DE068 (katamari sub_824D0650))
+BANJO_RENUT_HOOK(sub_824DE1A0, D3DArrayTexture_UnlockRect_hook);  // D3DArrayTexture_UnlockRect  // katamari-nx: N&B sub_8263E888, signature 1.00 (next 0.81) (tekken6-nx: Tekken sub_824DE1A0, from katamari sub_824D06E8)
+BANJO_RENUT_HOOK(sub_824D5D50, D3DConstantBuffer_Unlock_hook);  // D3DConstantBuffer_Unlock  // katamari-nx: N&B sub_82237D70, signature 1.00 (next 0.72) (tekken6-nx: Tekken sub_824D5D50, from katamari sub_824DB8B8)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D2090, D3DTexture_GetSurfaceLevel_hook);  // D3DTexture_GetSurfaceLevel  // katamari-nx: N&B sub_821D7E28, D3DTexture_GetSurfaceLevel: (texture, level, out), frame 176; the three getters read in the image (tekken6-nx: not hooked in Tekken 6, from katamari sub_824D2090)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D2160, D3DCubeTexture_GetCubeMapSurface_hook);  // D3DCubeTexture_GetCubeMapSurface  // katamari-nx: N&B sub_8263E8A0, D3DCubeTexture_GetCubeMapSurface: keeps a third argument (mr r28,r5: the face), frame 192 (tekken6-nx: not hooked in Tekken 6, from katamari sub_824D2160)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824D2228, D3DVolumeTexture_GetVolumeLevel_hook);  // D3DVolumeTexture_GetVolumeLevel  // katamari-nx: N&B sub_8263E980, D3DVolumeTexture_GetVolumeLevel: sig 0.75/0.65, the third of the three (tekken6-nx: not hooked in Tekken 6, from katamari sub_824D2228)
+BANJO_RENUT_HOOK(sub_824D5BC8, D3DDevice_CreateVertexBuffer_hook);  // D3DDevice_CreateVertexBuffer  // katamari-nx: N&B sub_8263D520, signature 0.89 (next 0.64) (tekken6-nx: Tekken sub_824D5BC8, from katamari sub_824DB698)
+BANJO_RENUT_HOOK(sub_824D5CA0, D3DDevice_CreateIndexBuffer_hook);  // D3DDevice_CreateIndexBuffer  // katamari-nx: N&B sub_8263D648, signature 0.88 (next 0.64) (tekken6-nx: Tekken sub_824D5CA0, from katamari sub_824DB7C0)
+BANJO_RENUT_HOOK(sub_824DF9E8, D3DDevice_CreateTexture_hook);  // D3DDevice_CreateTexture  // katamari-nx: N&B sub_8263EA68, signature 0.89 (next 0.38) (tekken6-nx: Tekken sub_824DF9E8, from katamari sub_824D22D8)
+BANJO_RENUT_HOOK(sub_824DF450, SetTextureHeader_hook);  // D3D_SetTextureHeader  // katamari-nx: N&B sub_8225C878, signature 0.91 (next 0.25) (tekken6-nx: Tekken sub_824DF450, from katamari sub_824D1B18)
+BANJO_RENUT_HOOK(sub_824DE468, FindTextureSize_hook);  // D3D_FindTextureSize  // katamari-nx: N&B sub_82255DC0, signature 0.98 (next 0.45) (tekken6-nx: Tekken sub_824DE468, from katamari sub_824D09C8)
+BANJO_RENUT_HOOK(sub_824DE2C0, GetMaxMipLevels_hook);  // D3D_GetMaxMipLevels  // katamari-nx: N&B sub_8263DC20, signature 1.00 (next 0.21) (tekken6-nx: Tekken sub_824DE2C0, from katamari sub_824D0820)
+BANJO_RENUT_HOOK(sub_824DE068, GetTextureDimensions_hook);  // D3D_GetTextureDimensions  // katamari-nx: N&B sub_821D7010, signature 1.00 (next 0.23) (tekken6-nx: Tekken sub_824DE068, from katamari sub_824D0650)
 BANJO_RENUT_UNHOOKED_HOOK(sub_8263DCA8, GetGpuTextureDimensions_hook);  // D3D_GetGpuTextureDimensions  // katamari-nx: not hooked (D3D_GetGpuTextureDimensions: its best match sub_824D0650 is GetTextureDimensions' (1.00))
-BANJO_RENUT_HOOK(sub_824DE228, BlockSizeOfGpuFormat_hook);  // D3D_BlockSizeOfGpuFormat  // katamari-nx: N&B sub_821D70A8, signature 1.00 (next 0.26) (tekken6-nx: hook at Tekken sub_824DE228 (katamari sub_824D0788))
-BANJO_RENUT_HOOK(sub_824DE348, AlignTextureDimensions_hook);  // D3D_AlignTextureDimensions  // katamari-nx: N&B sub_821D7140, signature 1.00 (next 0.29) (tekken6-nx: hook at Tekken sub_824DE348 (katamari sub_824D08A8))
-BANJO_RENUT_HOOK(sub_824DE7D8, GetMipTailLevelOffsetCoords_hook);  // D3D_GetMipTailLevelOffsetCoords  // katamari-nx: N&B sub_8263DD48, signature 0.95 (next 0.28) (tekken6-nx: hook at Tekken sub_824DE7D8 (katamari sub_824D0D38))
+BANJO_RENUT_HOOK(sub_824DE228, BlockSizeOfGpuFormat_hook);  // D3D_BlockSizeOfGpuFormat  // katamari-nx: N&B sub_821D70A8, signature 1.00 (next 0.26) (tekken6-nx: Tekken sub_824DE228, from katamari sub_824D0788)
+BANJO_RENUT_HOOK(sub_824DE348, AlignTextureDimensions_hook);  // D3D_AlignTextureDimensions  // katamari-nx: N&B sub_821D7140, signature 1.00 (next 0.29) (tekken6-nx: Tekken sub_824DE348, from katamari sub_824D08A8)
+BANJO_RENUT_HOOK(sub_824DE7D8, GetMipTailLevelOffsetCoords_hook);  // D3D_GetMipTailLevelOffsetCoords  // katamari-nx: N&B sub_8263DD48, signature 0.95 (next 0.28) (tekken6-nx: Tekken sub_824DE7D8, from katamari sub_824D0D38)

@@ -1,13 +1,16 @@
-# tekken6-nx: guest functions with a HAND-WRITTEN native (app/src/cpu/hot/banjo_hand_natives.h, namespace
-# banjo::hand::n_<id>). tools/localize_native.py puts each in front of the generated copy of its function wherever
-# that copy is used.
+# tekken6-nx (Katamari's entries removed; Tekken 6's come with its CPU pieces): guest functions with a HAND-WRITTEN native (app/src/cpu/hot/banjo_hand_natives.h, namespace
+# banjo::hand::n_<id>; Katamari's are at the end of that file). tools/localize_native.py puts each in front of the
+# generated copy of its function wherever that copy is used (banjo-nx's docs/enhancements.md, "Hand-written natives").
 #
 #   <address or generated name> [id=<namespace suffix>] [exact=<registers>]
 #
-# Policy (docs/reference/optimising-functions.md): an entry is added only from a console profile that passes the
-# gate, with its evidence (build, scene, thread, share, finding) in a comment on the line above. Empty until then.
-# 2026-11-24, console PGO+LTO 2026-11-21 (archived ELF), Cemetery reports 9-23, Main XThread: inlined in the copy of
-# sub_825234A0 (13.4 % of main's samples), 240 of its 364 samples on this loop's source loads (the skinning workers'
-# fresh 64-byte records, read once a frame): cache misses a prefetch ahead removes. Kept in the 2026-11-23 rounds
-# (main thread limits Cemetery: render waits for it 3.5-6 ms a frame).
-82533C00 exact=v0
+# exact: registers the original writes back that the native leaves exactly as the original does. Since the
+# register-diet codegen (2026-10-30 evening: non_argument_as_local, non_volatile_as_local) the originals write back
+# only r1, r3-r10, f1-f13 and v0-v13 (r0, r2, r11, r12, f0, the non-volatiles and v32-v63 are locals of each generated
+# function); every native here writes exactly what its processed original writes back, except the C runtime's three
+# (memset, memcpy, the word copy), which leave the scratch registers r4-r10 as banjo-nx's do (the guard skips those).
+#
+# First five: 2026-10-30, from the PC profile (out/pc_runs/renut4). The rest: 2026-10-30 evening, from the Ryujinx
+# (ARM) profile of the package rc1 (out/emu_runs/emu10_profile), ARM samples in brackets.
+# 2026-10-31: seven more, the user's request "hand optimise the top 7 functions of your choice": the hottest pure-data leaves of the rc3 console profile (docs/katamari-notes.md, "Seven more natives").
+# 2026-11-01 (rc10), the user's request "optimise these two sub_82277E70 and sub_822683D0 by hand": docs/katamari-notes.md, "rc10".

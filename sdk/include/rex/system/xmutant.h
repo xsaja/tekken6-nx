@@ -30,13 +30,6 @@ class XMutant : public XObject {
 
   X_STATUS ReleaseMutant(uint32_t priority_increment, bool abandon, bool wait);
 
-  // tekken6-nx (2026-11-21, tekken_hang_snapshot): the owner's guest thread id as last set (0 = none).
-  uint32_t owner_tid() const { return owner_tid_.load(std::memory_order_relaxed); }
-  // tekken6-nx (2026-11-21, diagnostics): called by XObject::SignalAndWait before it releases this mutant as its
-  // signal half: forgets the recorded owner when that release frees the mutant (the calling thread holds it once), so
-  // a hang snapshot shows the real owner. Diagnostic only; the release itself is done by rex::thread::SignalAndWait.
-  void NoteSignalAndWaitRelease();
-
   bool Save(stream::ByteStream* stream) override;
   static object_ref<XMutant> Restore(KernelState* kernel_state, stream::ByteStream* stream);
 
@@ -49,7 +42,6 @@ class XMutant : public XObject {
 
   std::unique_ptr<rex::thread::Mutant> mutant_;
   XThread* owning_thread_ = nullptr;
-  std::atomic<uint32_t> owner_tid_{0};
 };
 
 }  // namespace rex::system

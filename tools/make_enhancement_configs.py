@@ -158,7 +158,7 @@ Each variant is the base config with a few keys changed, so two logs compare dir
                                    once (banjo_renut_diag_null_ps); the GPU profile then shows the fur draws'
                                    vertex cost (the fur vanishes; its shaders compile on the console)
   banjo_renut_game_gamma_on.toml   package 36b: the game's gamma ramp applied to the output, as a 360 shows it
-                                   (banjo_renut_game_gamma on; darker midtones): to look at, a deliberate choice
+                                   (banjo_renut_game_gamma on; darker midtones): to look at, the user's call
   banjo_deko3d_light_branch_on.toml  package 36c: the heaviest lit shaders' point lights in branches on their reach
                                    (banjo_deko3d_light_branch on): the GPU A/B
   banjo_renut_device_swizzle_off.toml  package 36c: textures sampled through their header's swizzle, as before
@@ -167,7 +167,7 @@ Each variant is the base config with a few keys changed, so two logs compare dir
                                    run (in-run A/B target 15): the "[renut A/B]" line's GPU times
   banjo_deko3d_gpr32_ab.toml       package 36c: the same for banjo_deko3d_gpr32 (target 16)
   banjo_renut_fur_shells_2.toml    package 36c, NOT exact: every 2nd fur shell drawn (banjo_renut_fur_shells 2): the
-                                   look and the GPU time of thinner fur, a deliberate choice
+                                   look and the GPU time of thinner fur, the user's call
   banjo_deko3d_uam_wide_rows_off.toml  package 36d: the bone rows as four 32-bit loads, as before (the A/B of the
                                    128-bit rows; its cache deko3d_shaders_f447.bin is in the package)
   banjo_deko3d_latency_trim_on.toml  package 36e: input latency, the next frame recorded just in time where the GPU
@@ -194,9 +194,9 @@ Each variant is the base config with a few keys changed, so two logs compare dir
   banjo_deko3d_eager_kicks_ab.toml  package 36i: the same switched off and on every 4 s (in-run A/B target 18): the
                                    "[renut A/B]" line's fps and render thread time with and without it
   banjo_deko3d_eager_kicks_off.toml  package 36i: the frame to the GPU as before (200-draw lists at the next kick;
-                                   banjo_deko3d_eager_kicks off, on by default since 36i at on request)
+                                   banjo_deko3d_eager_kicks off, on by default since 36i at the user's request)
   banjo_renut_fur_shells_all.toml  package 36x: every fur shell drawn (banjo_renut_fur_shells_percent 100; 75 by default
-                                   since 36x, a deliberate choice)
+                                   since 36x, the user's call)
   banjo_renut_portrait_full.toml   package 36y: the dialogue portrait as the game draws it (every fur shell, its 4x MSAA;
                                    36y's tomls: 50 % shells and 2x MSAA)
   banjo_deko3d_async_variants_off.toml  package 36z3: a draw whose shader variant is not in deko3d_shaders.bin waits
@@ -213,7 +213,7 @@ Each variant is the base config with a few keys changed, so two logs compare dir
   banjo_display_sync_on.toml       package 35b: the frame limiter on the display's refresh (banjo_display_sync on;
                                    off by default: the emulator stalled with it), for a console try
   banjo_display_sync_off.toml      package 36i: the frame limiter on its own 33.3 ms timer again (banjo_display_sync
-                                   off; on by default since 36i for the console try, the emulator hangs with it)
+                                   off; on by default since 36i for the user's console try, the emulator hangs with it)
   banjo_renut_store_cards_off.toml  package 34: cached vertex and index copies hashed whole after every kick again (as
                                    before; the generated code still marks the cards), banjo_renut_store_cards off: the
                                    render thread's A/B of the store cards
@@ -279,7 +279,8 @@ import os
 import re
 import sys
 
-# Profiling is ON in every config (and in the shipped renut.toml) and OFF only in the verify config, onrequest: the CPU sampler of the SDK (switch_profile_stacks -> logs/rex/rex_profile.log, every pc with its count) and
+# Profiling is ON in every config (and in the shipped renut.toml) and OFF only in the verify config, at the user's
+# request: the CPU sampler of the SDK (switch_profile_stacks -> logs/rex/rex_profile.log, every pc with its count) and
 # the GPU time per pass category (masseffect_gpu_marks_categories -> the "GPU per Swap" lines). Both are plain cvars,
 # outside the enhancement master switches, and are written explicitly here so a config stays profiled even if the
 # default changes. banjo_profile.toml adds the app's own sampler (banjo_cpu_profiler -> banjo_profiler.log).
@@ -341,11 +342,11 @@ VARIANTS = {
     "banjo_transfers_off.toml": dict(PROFILING, banjo_gpu_dead_raster="false", banjo_gpu_rect_split="false",
                                      banjo_gpu_proof_depth_only="false", banjo_gpu_edram4_split_tiles="false",
                                      banjo_d3d_api_clear="false"),
-    # One console run that gives both GPU answers (on request, 2026-10-14): ZCULL in the reversed-depth
+    # One console run that gives both GPU answers (the user's request, 2026-10-14): ZCULL in the reversed-depth
     # direction (a change, read once by the driver at start: compare its "scene" time with an earlier run) and the GPU
     # time split by draw state and pixel shader (measurement only).
     "banjo_gpu_test.toml": dict(PROFILING, banjo_gpu_zcull_greater="true", banjo_diag_gpu_groups="2"),
-    # Everything to test in one console run (on request, 2026-10-14). Second form, after that run
+    # Everything to test in one console run (the user's request, 2026-10-14). Second form, after that run
     # (banjo_direct_state lost its A/B again; ZCULL greater showed nothing): GPU time split by draw group (the
     # marks are written when the work ends, masseffect_native_precise_marks, on by default), and the ring's use of
     # the Clear markers (banjo_d3d_api_clear) switched every 4 s: the "GPU A/B" line gives both halves' GPU time.
@@ -474,7 +475,7 @@ VARIANTS = {
                                                 banjo_ab_target="57"),
     "banjo_import9_steps.toml": dict(PROFILING, banjo_diag_gpu_groups="1", banjo_diag_import9_steps="true"),
     # The game's own frame pacing (its present interval: every frame rounded to 33 or 50 ms) instead of package 26's
-    # target_refreshRate = 0 + frame_cap = "30" in renut.toml ("it likes 20 if it cannot hold 30").
+    # target_refreshRate = 0 + frame_cap = "30" in renut.toml (the user's "it likes 20 if it cannot hold 30").
     "banjo_pacing_game.toml": dict(PROFILING, target_refreshRate="-1", frame_cap='"Off"'),
     # Renut's renderer's own in-run A/B (banjo_renut_ab_target): precise barriers; the render thread's pin.
     "banjo_renut_barriers_ab.toml": dict(PROFILING, **RENUT, banjo_renut_ab_target="1", banjo_renut_ab_s="4"),
@@ -501,7 +502,7 @@ VARIANTS = {
     "banjo_renut_words_ab.toml": dict(PROFILING, **RENUT, banjo_renut_ab_target="13", banjo_renut_ab_s="4"),
     "banjo_renut_record_ab.toml": dict(PROFILING, **RENUT, banjo_renut_ab_target="14", banjo_renut_ab_s="4"),
     "banjo_renut_gpu_shaders.toml": dict(PROFILING, **RENUT, banjo_renut_diag_gpu_shaders="true"),
-    # Package 28b: the three runs of its README in one (on request): renut.toml's settings, the GPU profile
+    # Package 28b: the three runs of its README in one (the user's request): renut.toml's settings, the GPU profile
     # split by pixel shader, and the record worker's in-run A/B (both halves carry the profile's timestamps alike).
     "banjo_renut_28b_test.toml": dict(PROFILING, **RENUT, banjo_renut_diag_gpu_shaders="true",
                                       banjo_renut_ab_target="14", banjo_renut_ab_s="4"),
@@ -552,7 +553,7 @@ VARIANTS = {
     "banjo_deko3d_ring_cleaner_off.toml": dict(PROFILING, **RENUT, banjo_deko3d_ring_cleaner="false"),
     # Package 35b (latency batch 3).
     "banjo_display_sync_on.toml": dict(PROFILING, **RENUT, banjo_display_sync="true"),
-    # 2026-10-20: on by default since 36i (the console try); this is the frame limiter's own timer again.
+    # 2026-10-20: on by default since 36i (the user's console try); this is the frame limiter's own timer again.
     "banjo_display_sync_off.toml": dict(PROFILING, **RENUT, banjo_display_sync="false"),
     # Package 36 (2026-10-19 night, GPU and the colour flash).
     "banjo_deko3d_txq_off.toml": dict(PROFILING, **RENUT, banjo_deko3d_txq_constants="false"),
@@ -569,7 +570,7 @@ VARIANTS = {
                                               banjo_renut_ab_target="15", banjo_renut_ab_s="4"),
     "banjo_deko3d_gpr32_ab.toml": dict(PROFILING, **RENUT, banjo_deko3d_gpr32="true", banjo_renut_ab_target="16",
                                        banjo_renut_ab_s="4"),
-    # 2026-10-20, NOT exact (a deliberate choice): every 2nd fur shell drawn (11 of Banjo's 21).
+    # 2026-10-20, NOT exact (the user's call): every 2nd fur shell drawn (11 of Banjo's 21).
     "banjo_renut_fur_shells_2.toml": dict(PROFILING, **RENUT, banjo_renut_fur_shells="2"),
     # 2026-10-20 (package 36d): the bone rows as four 32-bit loads again (its own cache, deko3d_shaders_f447.bin).
     "banjo_deko3d_uam_wide_rows_off.toml": dict(PROFILING, **RENUT, banjo_deko3d_uam_wide_rows="false"),
@@ -600,10 +601,10 @@ VARIANTS = {
     "banjo_deko3d_eager_kicks_off.toml": dict(PROFILING, **RENUT, banjo_deko3d_eager_kicks="false"),
     "banjo_deko3d_eager_kicks_ab.toml": dict(PROFILING, **RENUT, banjo_deko3d_eager_kicks="true",
                                              banjo_renut_ab_target="18", banjo_renut_ab_s="4"),
-    # 2026-10-21 (package 36u): SMAA on the final composite (render/smaa.cpp), on in every config (a deliberate choice): the
+    # 2026-10-21 (package 36u): SMAA on the final composite (render/smaa.cpp), on in every config (the user's call): the
     # high preset, in-run A/B 19, comparison pictures.
     "banjo_renut_smaa_high.toml": dict(PROFILING, **RENUT, banjo_renut_smaa="true", banjo_renut_smaa_quality="2"),
-    # 2026-10-21 (package 36x): every fur shell again (75 % in renut.toml, a deliberate choice; NOT exact).
+    # 2026-10-21 (package 36x): every fur shell again (75 % in renut.toml, the user's call; NOT exact).
     "banjo_renut_fur_shells_all.toml": dict(PROFILING, **RENUT, banjo_renut_fur_shells_percent="100"),
     # 2026-10-21 (package 36y): the dialogue portrait as the game draws it (50 % shells and 2x MSAA in renut.toml).
     "banjo_renut_portrait_full.toml": dict(PROFILING, **RENUT, banjo_renut_portrait_fur_shells_percent="100",
@@ -611,7 +612,7 @@ VARIANTS = {
     # 2026-10-21 (package 36z): the game's own 720p (648p handheld, 900p docked with the HUD at 1080p in renut.toml).
     # 2026-10-21 (package 36z3): draws wait for their shader compiles again (as before 36z3).
     "banjo_deko3d_async_variants_off.toml": dict(PROFILING, **RENUT, banjo_deko3d_async_variants="false"),
-    # 2026-10-21 (package 36z2): Renut's host mip levels for targets above 1x again (off in renut.toml, a deliberate choice).
+    # 2026-10-21 (package 36z2): Renut's host mip levels for targets above 1x again (off in renut.toml, the user's call).
     "banjo_renut_host_mips_on.toml": dict(PROFILING, **RENUT, banjo_renut_host_mips="true"),
     "banjo_renut_native_720p.toml": dict(PROFILING, **RENUT, banjo_renut_render_height_handheld="720",
                                          banjo_renut_render_height_docked="720",

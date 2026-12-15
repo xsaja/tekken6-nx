@@ -9,8 +9,10 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>  // port 630: std::min
+#include <rex/cvar.h>
+#include <rex/filesystem/read_filter.h>  // port 630
 #include <rex/filesystem/vfs.h>
-#include <rex/filesystem/devices/host_path_entry.h>
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/memory.h>
@@ -20,266 +22,20 @@
 #include <rex/system/xfile.h>
 #include <rex/thread/mutex.h>
 
-#include <cstring>
-#include <cstdio>
-#include <cstdlib>
-#include <fstream>
-#include <algorithm>
-#include <memory>
-#include <mutex>
-#include <unordered_map>
 #include <span>
-#include <string>
-#include <vector>
+
+// renut-ultimate (2026-11-16, port 143; tw2de_nx's, from nx-mod/rexglue-sdk-nx; off by default).
+REXCVAR_DEFINE_BOOL(kernel_scatter_read_offset_zero, false, "Kernel",
+                    "tw2de_nx (exact): NtReadFileScatter at byte offset 0 reads from offset 0: only -1 and -2 mean the "
+                    "file's own position. false: offset 0 read from wherever the file's position was, as before");
+
+// deadpool-nx (v1.0.1, 25a2e309).
+REXCVAR_DEFINE_BOOL(deadpool_xfile_read_position, true, "Kernel",
+                    "deadpool-nx: after a read the file's position is the read's offset plus the bytes read, also for "
+                    "a read at offset 0. false: a read at offset 0 added to the old position, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::system {
-
-namespace {
-
-bool tek6_env_enabled(const char* name) {
-  const char* value = std::getenv(name);
-  return value != nullptr && (std::strcmp(value, "1") == 0 ||
-                              std::strcmp(value, "true") == 0 ||
-                              std::strcmp(value, "on") == 0);
-}
-
-bool tek6_td_source_offset(const std::string& logical_name, uint64_t offset,
-                           uint32_t length, uint64_t* source_offset) {
-  const char* spec = std::getenv("TEK6_RUNTIME_TD_REMAP");
-  if (spec == nullptr || *spec == '\0') return false;
-
-  const std::string expected_suffix = ".BIN";
-  size_t begin = 0;
-  const std::string remap_spec(spec);
-  while (begin < remap_spec.size()) {
-    const size_t comma = remap_spec.find(',', begin);
-    const size_t end = comma == std::string::npos ? remap_spec.size() : comma;
-    const std::string segment = remap_spec.substr(begin, end - begin);
-    char bank[16]{};
-    unsigned long long requested_offset = 0;
-    unsigned long long requested_length = 0;
-    unsigned long long replacement_offset = 0;
-    if (std::sscanf(segment.c_str(), "%15[^:]:%llx:%llx:%llx", bank,
-                    &requested_offset, &requested_length,
-                    &replacement_offset) == 4) {
-      const std::string expected_name = std::string(bank) + expected_suffix;
-      const uint64_t request_end = requested_offset + requested_length;
-      const uint64_t read_end = offset + length;
-      if (logical_name == expected_name && requested_length != 0 &&
-          request_end >= requested_offset && offset >= requested_offset &&
-          read_end >= offset && read_end <= request_end &&
-          replacement_offset <= UINT64_MAX - (offset - requested_offset)) {
-        *source_offset = replacement_offset + (offset - requested_offset);
-        return true;
-      }
-    }
-    if (comma == std::string::npos) break;
-    begin = comma + 1;
-  }
-  return false;
-}
-
-// XMemDecompressSegmentTD expands the DATA archive into a sparse logical
-// address space.  DATA*.IDX stores the source page in 0x8000-byte units; the
-// decoder writes each entry at raw_offset * 0x8000 in the .dec stream.  The
-// guest, however, reads logical substreams whose offsets are not generally
-// the IDX table's cumulative byte offsets.  The old bridge therefore needed
-// hand-entered (offset,length -> decoded offset) guesses.  The opt-in bridge
-// below learns those associations from unambiguous IDX sizes and keeps the
-// inferred segments per XFile.
-struct Tekken6TdIndexEntry {
-  uint32_t index = 0;
-  uint64_t decoded_start = 0;
-  uint64_t size = 0;
-};
-
-struct Tekken6TdIndexTable {
-  std::filesystem::path decoded_path;
-  uint64_t decoded_size = 0;
-  std::vector<Tekken6TdIndexEntry> entries;
-};
-
-std::mutex g_tekken6_td_index_cache_mutex;
-std::unordered_map<std::string, std::shared_ptr<const Tekken6TdIndexTable>>
-    g_tekken6_td_index_cache;
-
-bool tek6_read_be32(const std::vector<uint8_t>& bytes, size_t offset, uint32_t* value) {
-  if (offset > bytes.size() || bytes.size() - offset < 4) return false;
-  *value = (uint32_t(bytes[offset]) << 24) |
-           (uint32_t(bytes[offset + 1]) << 16) |
-           (uint32_t(bytes[offset + 2]) << 8) | uint32_t(bytes[offset + 3]);
-  return true;
-}
-
-std::shared_ptr<const Tekken6TdIndexTable> tek6_load_td_index(
-    const std::filesystem::path& bin_path) {
-  const std::filesystem::path decoded_path = [&] {
-    auto p = bin_path;
-    p.replace_extension(".dec");
-    return p;
-  }();
-  const std::string cache_key = decoded_path.lexically_normal().string();
-
-  {
-    std::lock_guard<std::mutex> lock(g_tekken6_td_index_cache_mutex);
-    auto it = g_tekken6_td_index_cache.find(cache_key);
-    if (it != g_tekken6_td_index_cache.end()) return it->second;
-  }
-
-  auto table = std::make_shared<Tekken6TdIndexTable>();
-  table->decoded_path = decoded_path;
-  std::error_code ec;
-  if (!std::filesystem::is_regular_file(decoded_path, ec)) return nullptr;
-  table->decoded_size = std::filesystem::file_size(decoded_path, ec);
-  if (ec || table->decoded_size == 0) return nullptr;
-
-  auto idx_path = bin_path;
-  idx_path.replace_extension(".IDX");
-  if (!std::filesystem::is_regular_file(idx_path, ec)) return nullptr;
-  const uint64_t idx_size = std::filesystem::file_size(idx_path, ec);
-  // IDX files are tiny (the largest local character bank is well below this),
-  // and refusing a malformed/hostile file keeps this read path bounded.
-  if (ec || idx_size == 0 || idx_size > 16 * 1024 * 1024 || (idx_size & 7) != 0) {
-    return nullptr;
-  }
-
-  std::ifstream idx(idx_path, std::ios::binary);
-  std::vector<uint8_t> bytes(static_cast<size_t>(idx_size));
-  if (!idx.read(reinterpret_cast<char*>(bytes.data()),
-                static_cast<std::streamsize>(bytes.size()))) {
-    return nullptr;
-  }
-
-  for (size_t pos = 0; pos < bytes.size(); pos += 8) {
-    uint32_t raw_offset = 0;
-    uint32_t entry_size = 0;
-    if (!tek6_read_be32(bytes, pos, &raw_offset) ||
-        !tek6_read_be32(bytes, pos + 4, &entry_size)) {
-      return nullptr;
-    }
-    if (raw_offset == 0xffffffffu || entry_size == 0 || entry_size == 0xffffffffu) {
-      continue;
-    }
-    const uint64_t decoded_start = uint64_t(raw_offset) * 0x8000ull;
-    if (decoded_start > table->decoded_size ||
-        uint64_t(entry_size) > table->decoded_size - decoded_start) {
-      // A truncated decoded bank must never cause us to read the neighbouring
-      // region.  Ignore this entry; if all useful entries are absent the
-      // bridge simply falls back to the retail/raw path.
-      continue;
-    }
-    table->entries.push_back({static_cast<uint32_t>(pos / 8), decoded_start,
-                              uint64_t(entry_size)});
-  }
-  if (table->entries.empty()) return nullptr;
-
-  std::sort(table->entries.begin(), table->entries.end(),
-            [](const Tekken6TdIndexEntry& left, const Tekken6TdIndexEntry& right) {
-              if (left.decoded_start != right.decoded_start) {
-                return left.decoded_start < right.decoded_start;
-              }
-              return left.index < right.index;
-            });
-
-  {
-    std::lock_guard<std::mutex> lock(g_tekken6_td_index_cache_mutex);
-    auto [it, inserted] = g_tekken6_td_index_cache.emplace(cache_key, table);
-    return inserted ? table : it->second;
-  }
-}
-
-bool tek6_td_idx_source_offset(const std::filesystem::path& bin_path,
-                               uint64_t logical_offset, uint32_t length,
-                               std::vector<Tekken6TdVirtualSegment>& segments,
-                               uint64_t* source_offset) {
-  if (length == 0) return false;
-  const auto table = tek6_load_td_index(bin_path);
-  if (!table) return false;
-  const uint64_t read_end = logical_offset + uint64_t(length);
-  if (read_end < logical_offset) return false;
-
-  auto add_segment = [&](const Tekken6TdIndexEntry& entry, uint64_t logical_start,
-                         uint64_t logical_length) -> bool {
-    if (logical_start > UINT64_MAX - logical_length ||
-        entry.decoded_start > table->decoded_size ||
-        uint64_t(length) > table->decoded_size - entry.decoded_start) {
-      return false;
-    }
-    // Permit a request slightly larger than an IDX entry only when the
-    // decoded file itself contains the complete requested range.  This is
-    // needed for the observed DATA301 continuation read, whose request spans
-    // the entry header and padding before the next 0x8000 page.
-    const uint64_t usable_length = std::max(logical_length, uint64_t(length));
-    if (entry.decoded_start > table->decoded_size - usable_length) return false;
-    segments.push_back({logical_start, entry.decoded_start, usable_length, entry.index});
-    *source_offset = entry.decoded_start + (logical_offset - logical_start);
-    return *source_offset <= table->decoded_size - uint64_t(length);
-  };
-
-  // An exact-size match is the strongest evidence available at this layer.
-  // Refuse duplicate sizes: guessing between repeated character records is
-  // worse than retaining the raw path and makes the bridge non-diagnostic.
-  const Tekken6TdIndexEntry* exact = nullptr;
-  size_t exact_count = 0;
-  for (const auto& entry : table->entries) {
-    if (entry.size == uint64_t(length)) {
-      exact = &entry;
-      ++exact_count;
-    }
-  }
-  if (exact_count == 1 && add_segment(*exact, logical_offset, exact->size)) {
-    return true;
-  }
-
-  // Reuse the newest inferred segment before extending a stream.  New exact
-  // anchors intentionally shadow older overlapping segments (DATA304 has
-  // several independent logical substreams in one DATA*.BIN).
-  for (auto it = segments.rbegin(); it != segments.rend(); ++it) {
-    if (logical_offset < it->logical_start ||
-        logical_offset > UINT64_MAX - uint64_t(length) ||
-        read_end > it->logical_start + it->length) {
-      continue;
-    }
-    const uint64_t delta = logical_offset - it->logical_start;
-    if (it->decoded_start > table->decoded_size - delta ||
-        uint64_t(length) > table->decoded_size - it->decoded_start - delta) {
-      continue;
-    }
-    *source_offset = it->decoded_start + delta;
-    return true;
-  }
-
-  // If no unique size identifies the first request, offset zero is still a
-  // safe anchor only for IDX entry zero.  This handles DATA302's partial read
-  // of entry zero without mistaking one of its repeated sizes for another
-  // entry.
-  if (logical_offset == 0) {
-    auto zero = std::find_if(table->entries.begin(), table->entries.end(),
-                             [](const Tekken6TdIndexEntry& entry) {
-                               return entry.decoded_start == 0;
-                             });
-    if (zero != table->entries.end() && add_segment(*zero, 0, zero->size)) {
-      return true;
-    }
-  }
-
-  // A request immediately after a known segment is commonly a short prefix
-  // of the next physical IDX region.  Follow decoded physical order, but do
-  // not bridge arbitrary gaps or unrelated reads.
-  for (auto it = segments.rbegin(); it != segments.rend(); ++it) {
-    if (logical_offset != it->logical_start + it->length) continue;
-    auto next = std::find_if(table->entries.begin(), table->entries.end(),
-                             [&](const Tekken6TdIndexEntry& entry) {
-                               return entry.decoded_start > it->decoded_start;
-                             });
-    if (next != table->entries.end() && add_segment(*next, logical_offset, next->size)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-}  // namespace
 
 XFile::XFile(KernelState* kernel_state, rex::filesystem::File* file, bool synchronous)
     : XObject(kernel_state, kObjectType), file_(file), is_synchronous_(synchronous) {
@@ -413,83 +169,40 @@ X_STATUS XFile::ReadInternal(uint32_t buffer_guest_address, uint32_t buffer_leng
                                         memory::PageAccess::kReadWrite) {
           result = X_STATUS_ACCESS_VIOLATION;
         } else {
-          uint8_t* destination =
-              buffer_physical_heap
-                  ? memory()->TranslatePhysical(
-                        buffer_physical_heap->GetPhysicalAddress(buffer_guest_address))
-                  : memory()->TranslateVirtual(buffer_guest_address);
-          uint64_t source_offset = byte_offset;
-          bool decoded_overlay = false;
-          std::string logical_name = name();
-          const bool td_file = logical_name.size() == 11 &&
-                               logical_name.rfind("DATA", 0) == 0 &&
-                               logical_name.substr(7) == ".BIN";
-          const bool remapped = td_file && tek6_td_source_offset(
-              logical_name, byte_offset, buffer_length, &source_offset);
-          const bool idx_bridge = td_file &&
-                                  tek6_env_enabled("TEK6_RUNTIME_TD_IDX_BRIDGE");
-          const auto* host_entry =
-              dynamic_cast<const rex::filesystem::HostPathEntry*>(file_->entry());
-          std::filesystem::path decoded_path;
-          if (host_entry) {
-            decoded_path = host_entry->host_path();
-            decoded_path.replace_extension(".dec");
-          }
-          bool use_decoded_bank = false;
-          if (host_entry && idx_bridge && !remapped) {
-            uint64_t idx_source_offset = 0;
-            if (tek6_td_idx_source_offset(host_entry->host_path(), byte_offset,
-                                          buffer_length, tekken6_td_segments_,
-                                          &idx_source_offset)) {
-              source_offset = idx_source_offset;
-              use_decoded_bank = true;
-            }
-          }
-          if (host_entry && remapped && tek6_env_enabled("TEK6_RUNTIME_TD_BRIDGE")) {
-            use_decoded_bank = true;
-          }
-          // Some extracted banks retain the guest's logical offsets in their
-          // IDX records, while the raw .BIN is shorter than that logical
-          // address space.  Keep this diagnostic and opt-in: only fall back
-          // to the decoded companion when the raw request is provably beyond
-          // the raw file but fully contained by the decoded bank.
-          if (host_entry && !use_decoded_bank &&
-              tek6_env_enabled("TEK6_RUNTIME_TD_DECODED_FALLBACK")) {
-            const uint64_t raw_size = host_entry->size();
-            std::error_code decoded_ec;
-            const uint64_t decoded_size = std::filesystem::file_size(decoded_path, decoded_ec);
-            const uint64_t request_end = source_offset + uint64_t(buffer_length);
-            if (source_offset >= raw_size && request_end >= source_offset &&
-                !decoded_ec && request_end <= decoded_size) {
-              use_decoded_bank = true;
-            }
-          }
-          if (use_decoded_bank) {
-              std::error_code ec;
-              if (std::filesystem::is_regular_file(decoded_path, ec)) {
-                std::ifstream decoded(decoded_path, std::ios::binary);
-                decoded.seekg(static_cast<std::streamoff>(source_offset), std::ios::beg);
-                decoded.read(reinterpret_cast<char*>(destination), buffer_length);
-                bytes_read = static_cast<size_t>(std::max<std::streamsize>(decoded.gcount(), 0));
-                result = decoded.bad() ? X_STATUS_UNSUCCESSFUL : X_STATUS_SUCCESS;
-                decoded_overlay = true;
-              }
-          }
-          if (!decoded_overlay) {
-            result = file_->ReadSync(std::span<uint8_t>(destination, buffer_length),
-                                     size_t(source_offset), &bytes_read);
-          }
+          result = file_->ReadSync(
+              std::span<uint8_t>(
+                  buffer_physical_heap
+                      ? memory()->TranslatePhysical(
+                            buffer_physical_heap->GetPhysicalAddress(buffer_guest_address))
+                      : memory()->TranslateVirtual(buffer_guest_address),
+                  buffer_length),
+              size_t(byte_offset), &bytes_read);
           if (XSUCCEEDED(result)) {
+            // Port 630 (nier-nx, rex/filesystem/read_filter.h): the app's filter sees the bytes read, before the watches.
+            if (const auto filter = rex::filesystem::GetReadFilter(); filter && bytes_read && file_->entry()) {
+              filter(*file_->entry(), byte_offset,
+                     std::span<uint8_t>(buffer_physical_heap
+                                            ? memory()->TranslatePhysical(
+                                                  buffer_physical_heap->GetPhysicalAddress(buffer_guest_address))
+                                            : memory()->TranslateVirtual(buffer_guest_address),
+                                        std::min<size_t>(bytes_read, buffer_length)));
+            }
             if (buffer_physical_heap) {
               buffer_physical_heap->TriggerCallbacks(
                   rex::thread::global_critical_region::AcquireDirect(), buffer_guest_address,
                   buffer_length, true, true);
             }
 
-            if (byte_offset) {
-              position_ = byte_offset;
+            static const bool read_position = REXCVAR_GET(deadpool_xfile_read_position);
+            if (read_position) {
+              // byte_offset is already the position when the game passed -1 (above).
+              position_ = byte_offset + bytes_read;
+            } else {
+              if (byte_offset) {
+                position_ = byte_offset;
+              }
+              position_ += bytes_read;
             }
-            position_ += bytes_read;
           }
         }
       }
@@ -539,11 +252,16 @@ X_STATUS XFile::ReadScatter(uint32_t segments_guest_address, uint32_t length, ui
     }
 
     uint32_t bytes_read = 0;
+    // Port 143 (tw2de_nx, kernel_scatter_read_offset_zero): -1 and -2 mean the file's own position; any other value,
+    // 0 included, is an offset. `byte_offset ? ... : -1` read a scatter request at offset 0 from the position.
+    static const bool offset_zero = REXCVAR_GET(kernel_scatter_read_offset_zero);
+    const bool own_position = byte_offset == uint64_t(-1) || byte_offset == uint64_t(-2);
     result = ReadInternal(
         read_buffer, read_length,
-        byte_offset
-            ? ((byte_offset != -1 && byte_offset != -2) ? byte_offset + read_total : byte_offset)
-            : -1,
+        offset_zero ? (own_position ? byte_offset : byte_offset + read_total)
+                    : (byte_offset ? ((byte_offset != -1 && byte_offset != -2) ? byte_offset + read_total
+                                                                               : byte_offset)
+                                   : -1),
         &bytes_read, apc_context, false);
 
     if (result != X_STATUS_SUCCESS) {

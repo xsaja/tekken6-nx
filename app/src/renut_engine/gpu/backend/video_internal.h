@@ -37,6 +37,11 @@ void SubmitAndWaitLocked(VideoState &s);
 // Waits for a slot's submitted list, if it has one (its fence is waited only
 // once), ahead of the slot's reuse.
 void WaitSlotLocked(VideoState &s, uint32_t slot);
+// banjo-nx (2026-11-21, item 5): whether the slot's last submit was the command stage's (banjo_deko3d_stage_submit).
+bool SubmitWasStaged(uint32_t slot);
+// pgr4-nx (2026-12-05, A/B 253's fix): waits until the command stage has made the last kick submit handed to it
+// (StageKickCall), before the render thread uses the queue itself (the swap chain's acquire: dkQueueAcquireImage).
+void WaitStagedKicksLocked();
 
 // banjo-nx (2026-10-20, input latency, banjo_deko3d_latency_trim): after the frame's present, holds the render thread
 // until the GPU has finished all but the frame's last part (video.cpp); its 10 s report line (empty when off).
@@ -46,6 +51,8 @@ std::string LatencyTrimReport();  // atomics: any thread
 // Once a slot's lists have finished: writes the results of its memexport
 // draws to guest memory (draw.cpp).
 void CompleteMemExportsLocked(uint32_t slot);
+// ssasr-nx (2026-12-01, ssasr_present_compute_check; backend/present.cpp): the slot's frame has run: its check compared.
+void CompletePresentCheckLocked(VideoState &s, uint32_t slot);
 
 // Once a slot's lists have finished: the cached vertex and index copies freed
 // while it recorded can be reused (draw.cpp).
@@ -53,6 +60,8 @@ void ReleaseCacheCopiesLocked(uint32_t slot);
 
 // A new descriptor set for stream_convert_cs (its buffers unset).
 std::unique_ptr<plume::RenderDescriptorSet> CreateStreamConvertSet(VideoState &s);
+// sasrt-nx (2026-11-08): a new descriptor set for fetch_copy_cs (its buffers unset).
+std::unique_ptr<plume::RenderDescriptorSet> CreateFetchCopySet(VideoState &s);
 // A new descriptor set for target_readback_cs's words buffer (unset).
 std::unique_ptr<plume::RenderDescriptorSet> CreateTargetReadbackSet(VideoState &s);
 // Right after the current list begins / before it ends: its GPU timestamps.

@@ -37,6 +37,17 @@ struct StatsPaths {
 };
 StatsPaths ReadStatsPaths();
 
+// culdcept-nx (2026-11-20): the read-only handles kept open (HostPathEntry::Park, filesystem_keep_open).
+struct StatsKeepOpen {
+  uint64_t reused = 0;          // opens served by a parked handle (no file-system request)
+  uint64_t parked = 0;          // closes that parked their handle instead of closing it
+  uint64_t evicted = 0;         // parked handles closed to stay within filesystem_keep_open_max
+  uint64_t live = 0;            // parked now
+  uint64_t restats_skipped = 0; // size queries answered from the tree on a read-only device
+};
+StatsKeepOpen ReadStatsKeepOpen();
+void NoteRestatSkipped();
+
 class HostPathDevice : public Device {
  public:
   HostPathDevice(const std::string_view mount_path, const std::filesystem::path& host_path,
@@ -54,10 +65,14 @@ class HostPathDevice : public Device {
   // and read-only devices leave it off (see a5c3a963 ghost-file fix).
   bool allow_share_delete() const { return allow_share_delete_; }
   const std::filesystem::path& host_path() const { return host_path_; }
+  // Port 542 (wwe2k14-nx v1.0.1, its 0906b13f; hardened): a writable device whose contents never change in practice
+  // (a DLC package) may still use the on-disk index, at this path (call before Initialize). The validation pass (every
+  // directory listed again, name/type/size) throws a stale index away, as for the game tree. An empty path = none.
+  void UseIndexAt(const std::filesystem::path& path) { index_override_ = path; }
 
-  // Some title boot code opens a mounted directory as a raw volume handle
-  // and reads the volume's sector header from that handle.  Keep this opt-in
-  // so the normal extracted-tree device remains an ordinary HostPathDevice.
+  // tekken6-nx: some title boot code opens a mounted directory as a raw volume handle and reads the volume's sector
+  // header from that handle (Tekken 6's Partition1 "Josh" sector). Opt-in: the normal extracted-tree device stays an
+  // ordinary HostPathDevice.
   void EnableRootSectorProbe() { root_sector_probe_enabled_ = true; }
   bool root_sector_probe_enabled() const { return root_sector_probe_enabled_; }
 
@@ -84,7 +99,8 @@ class HostPathDevice : public Device {
   std::unique_ptr<Entry> root_entry_;
   bool read_only_;
   bool allow_share_delete_;
-  bool root_sector_probe_enabled_ = false;
+  std::filesystem::path index_override_;  // port 542
+  bool root_sector_probe_enabled_ = false;  // tekken6-nx
 };
 
 }  // namespace rex::filesystem

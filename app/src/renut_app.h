@@ -1,6 +1,7 @@
 #pragma once
 #include "profiler/banjo_pc_profiler.h"
 #include "banjo_pgo.h"
+#include "renut_bolt.h"  // renut-ultimate (2026-12-11): a BOLT-instrumented NRO's counter dumps
 #include <rex/filesystem.h>
 #include <rex/platform.h>
 #include <rex/rex_app.h>
@@ -14,21 +15,31 @@
 #include "renut_engine/mnk_controls.h"
 #include "renut_engine/Timer.h"
 #include "renut_engine/Fps.h"
+#include "renut_engine/perf/frame_stats.h"  // port 430 (Theft4-NX U22): the debug overlay's frame statistics
 #include "renut_engine/hooks.h"
-// katamari-nx: N&B's title update is not part of this port (Beautiful Katamari has no title update in the files). The DLC installer is (2026-10-31, 16 DLC packages): reNut upstream's, game-agnostic.
+// katamari-nx: N&B's title update is not part of this port (Beautiful Katamari has no title update in the user's
+// files). The DLC installer is (2026-10-31, the user's 16 DLC packages): reNut upstream's, game-agnostic.
 #include "renut_engine/dlc_install.h"
 #include "profiler/profiler.h"
 #include "profiler/profiler_overlay.h"
+#include "game_menu.h"  // blur-nx (2026-11-18): the game menu (A+B+X+Y+L+R, F8)
+#include "shader_prep_screen.h"  // S4ep2-XBLA-nx: the "Preparing shaders" screen (s4ep2_prepare_shaders_list)
+#include "me/me_native_system.h"
 // banjo-nx (2026-10-16): Renut's Direct3D-level renderer, the boot choice banjo_renderer = "renut"
 // (app/src/renut_engine/gpu, tools/renut_gpu_import.py, docs/renut-renderer-port.md).
 #if BANJO_RENUT_RENDERER
 #include "renut_engine/gpu/banjo_renut_select.h"
 #include "renut_engine/gpu/overlay/app_integration.h"
 #include "renut_engine/gpu/banjo_renut_capture.h"
+#include "renut_engine/gpu/guest/guest_records.h"  // port 679: PrepareBeforeGame
 #endif
 #include "cpu/banjo_enhancements.h"
-#include "tekken6_guest.h"
-namespace tekken::wmv3_bench { void RunIfAsked(); }  // src/cpu/tekken_wmv3_bench.cpp
+#include "tekken6_guest.h"  // tekken6-nx: the vtable thunks (OnPostLoadXexImage)
+namespace tekken {
+void ApplyConsoleLanguage();  // src/tekken_language.cpp
+void StartMemorySnapshots();  // src/tekken_memsnap.cpp (PC: P key)
+void ApplyPlayerName();       // src/tekken_player_name.cpp
+}  // namespace tekken
 #include <rex/filesystem/devices/host_path_device.h>
 #if defined(KATAMARI_BUILTIN_CONFIG)
 #include "katamari_builtin_config.h"  // generated from app/katamari_switch_defaults.toml and katamari_switch.toml (CMake)
@@ -36,23 +47,38 @@ namespace tekken::wmv3_bench { void RunIfAsked(); }  // src/cpu/tekken_wmv3_benc
 namespace katamari::stage_diag {
 void Start();  // src/cpu/katamari_stage_diag.cpp
 }
+namespace blur::small_alloc {
+void Enable();  // blur-nx (2026-11-17, #220; renut-ultimate port 151): src/blur_small_alloc.cpp, after setup
+}
 #include "native/nfsmw_nativo_captura.h"
 #if !REX_PLATFORM_SWITCH
 #include "profiler/nfsmw_perfil_pc.h"
 #endif
 #include <rex/ui/window.h>
 //#include <rex/discord_rpc.h>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <thread>
 
 REXCVAR_DECLARE(bool, banjo_show_fps);  // banjo-nx (2026-10-21): profiler/profiler.cpp
+REXCVAR_DECLARE(bool, switch_apm_on_thread);  // port 395 (Gears-NX): main.cpp
+REXCVAR_DECLARE(bool, banjo_diag_runtime_census);  // cpu/banjo_codegen_checks.cpp
+// S4ep2-XBLA-nx (s4ep2_frame_capture, s4ep2_capture_combo): the frame captures' request (render/draw.cpp) and the
+// Switch input driver's L3 + R3 hook (sdk/src/input/switch/switch_input_driver.cpp).
+namespace renut::gpu {
+void S4CaptureRequest(int delay_ms, const char *why);
+}
+#if REX_PLATFORM_SWITCH
+extern void (*rex_switch_capture_combo)();
+#endif
 
 REXCVAR_DECLARE(bool, banjo_mesa_disk_cache_off);
 REXCVAR_DECLARE(bool, masseffect_nvk_cache_per_stage);
 REXCVAR_DECLARE(bool, banjo_gpu_boost);
-REXCVAR_DECLARE(bool, tekken_saltynx);
 #if BANJO_RENUT_RENDERER
 REXCVAR_DECLARE(bool, banjo_renut_linked_stages);  // renut_engine/gpu/banjo_renut_tuning.cpp
 #endif
@@ -61,12 +87,12 @@ REXCVAR_DECLARE(bool, banjo_gpu_zcull_greater);
 extern "C" {
 void RexSwitchApmRequestGpuMhz(int mhz);  // sdk/src/ui/switch_apm.cpp
 void RexSwitchApmApply(void);
-void RexSwitchSaltyNxEnable(int enabled);  // sdk/src/ui/switch_saltynx.cpp
 }
 #endif
 
-namespace tekken { void ApplyConsoleLanguage(); }  // src/tekken_language.cpp
-namespace tekken { void StartMemorySnapshots(); }  // src/tekken_memsnap.cpp (PC: P key)
+namespace renut { void RegisterBranchThunks(); }  // port 688: src/renut_branch_thunks.cpp
+
+extern "C" const char* RexAppBuildStamp(void);  // port 193 (TFU-nx's): src/build_stamp.cpp
 
 class RenutApp : public rex::ReXApp {
 public:
@@ -112,6 +138,9 @@ public:
     //     rex::cvar::LoadConfig("renut.toml");
     // }
 
+    // blur-nx (2026-11-18): the game menu's fonts (the console's own shared font) in the SDK drawer's atlas.
+    void OnConfigureFonts(ImFontAtlas* atlas) override { blur::AddGameMenuFonts(atlas); }
+
     void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
 #if BANJO_RENUT_RENDERER
         // katamari-nx (2026-11-01): the app's dialogs draw with the ImGui inside this executable, whose context only
@@ -119,15 +148,39 @@ public:
         // no context at all. The emulated GPU is a reference image: no overlays.
         if (!banjo::renut_gpu::Active()) return;
 #endif
+        // Port 430 (2026-11-30; Theft4-NX's U22): the SDK's debug overlay (F3, the "Debug" window) drew an empty
+        // window: nothing gave it the game's frame statistics (SetGuestFrameStats had no caller). Renut's own (one game
+        // frame = one D3DDevice_Swap). UI only.
+        SetGuestFrameStats([] {
+            const renut::frame_stats::Snapshot snap = renut::frame_stats::Get();
+            rex::ui::FrameStats f;
+            f.fps = snap.fps;
+            f.frame_time_ms = snap.frame_ms;
+            f.frame_count = snap.fps > 0.0 ? 1 : 0;
+            return f;
+        });
         //drawer->AddDialog(new FpsOverlayDialog(drawer));
         fps_dialog_ = std::make_unique<FpsOverlayDialog>(drawer);
         fps_dialog_->fpsManager = &fpsManager;
         fpsManager.showFPS = REXCVAR_GET(banjo_show_fps);  // banjo-nx (2026-10-21)
+        fpsManager.GetCreateCounter("Shown");  // port 196 (S4ep1-nx's): made here, before the display thread ticks it
         drawer->AddDialog(fps_dialog_.get());
         drawer->AddDialog(new RenuLogOverlayDialog(drawer));
+#if REX_PLATFORM_SWITCH
+        // S4ep2-XBLA-nx (s4ep2_capture_combo): L3 + R3 asks for a frame capture (nothing without s4ep2_frame_capture).
+        if (REXCVAR_QUERY(bool, s4ep2_capture_combo) && REXCVAR_QUERY(bool, s4ep2_frame_capture))
+          rex_switch_capture_combo = [] { renut::gpu::S4CaptureRequest(0, "button (L3 + R3)"); };
+#endif
         // CPU/GPU profiler window ported from UnleashedRecomp (F5 / banjo_show_profiler).
         profiler_dialog_ = std::make_unique<ProfilerOverlayDialog>(drawer);
         drawer->AddDialog(profiler_dialog_.get());
+        // S4ep2-XBLA-nx (2026-11-19): the shaders prepared before the game (s4ep2_prepare_shaders_list); no frame asked
+        // for unless that runs (Switch builds only).
+        RegisterShaderPrepScreen(drawer);
+        // blur-nx (2026-11-18, the user's request): the game menu. Attached for good (its constructor adds it), it
+        // asks for no ImGui frame while closed (WantsFrame), so the drawer builds none for it then.
+        game_menu_ = std::make_unique<blur::GameMenuDialog>(drawer, config_path(), [this] { return runtime(); },
+                                                            [this] { return immediate_drawer(); });
 #if !REX_PLATFORM_SWITCH
         path_wizard_ = new PathSetupWizard(drawer);
         drawer->AddDialog(path_wizard_);
@@ -147,7 +200,8 @@ public:
         banjo::ApplyMasterSwitches();
         tekken::ApplyConsoleLanguage();  // src/tekken_language.cpp
         tekken::StartMemorySnapshots();  // src/tekken_memsnap.cpp (PC only: P = guest memory snapshot)
-        // Tekken 6's Cache1 bootstrap checks sectors_per_allocation_unit * bytes_per_sector == 0x8000.
+        tekken::ApplyPlayerName();       // src/tekken_player_name.cpp (before the profile is made)
+        // tekken6-nx: Tekken 6's Cache1 bootstrap checks sectors_per_allocation_unit * bytes_per_sector == 0x8000.
         config.null_device_sectors_per_allocation_unit = 0x40;
 #if REX_PLATFORM_SWITCH
         // Before the Vulkan device exists (the graphics system creates it after this). Mesa's own disk cache
@@ -183,11 +237,14 @@ public:
         // (rex_stderr.log) and requests nothing when docked.
         if (banjo::EnhancementActive(banjo::EnhancementGroup::kNonCpu, REXCVAR_GET(banjo_gpu_boost))) {
             RexSwitchApmRequestGpuMhz(460);
-            RexSwitchApmApply();
+            // Port 395 (Gears-NX, 2026-11-27): on a thread of its own (switch_apm_on_thread): its StillMemoryDuring poll
+            // held the start about 1.5 s before the window was made. Joined at OnShutdown (std::thread::detach throws
+            // ENOSYS on the Switch).
+            if (REXCVAR_GET(switch_apm_on_thread))
+                apm_thread_ = std::thread([] { RexSwitchApmApply(); });
+            else
+                RexSwitchApmApply();
         }
-        // SaltyNX block (tekken_saltynx): on the console it connects and the overlay shows FPS and resolution. Its
-        // profiler-thread probe faulted in Ryujinx (emu1, 38 s in), so the Ryujinx test tomls turn it off.
-        RexSwitchSaltyNxEnable(REXCVAR_GET(tekken_saltynx) ? 1 : 0);
 #endif
 #if BANJO_RENUT_RENDERER
         if (banjo::renut_gpu::Active()) {
@@ -197,6 +254,10 @@ public:
             return;
         }
 #endif
+        if (me::native::Enabled()) {
+            config.graphics = me::native::CreateGraphicsSystem();
+            banjo::profiler::SetRendererInfo("Native Vulkan (PM4 ring)", "");
+        }
     }
 
 #if BANJO_RENUT_RENDERER
@@ -218,13 +279,15 @@ public:
     void StartRenutRenderer() {}
 #endif
 
+    // Port 679 (prototype-nx; renut_early_physical_mb, 0 = nothing): the record heap and the renderer's physical blocks
+    // reserved before the game's own memory setup takes all the free guest physical memory.
+    // tekken6-nx: the game's 364 vtable tail-call thunks, and the disk the retail storage bootstrap looks for. It reads
+    // the raw volume sector at 0x800 from Partition1's root handle, then opens \Device\Image and Partition0 (an empty
+    // NullDevice in the SDK) as roots of its DATA*.IDX/BIN opens: both are the extracted disc here.
     void OnPostLoadXexImage() override {
         tekken6::InstallVtableThunks(runtime());
         auto* fs = runtime() ? runtime()->file_system() : nullptr;
         if (!fs) return;
-        // The retail storage bootstrap reads the raw volume sector at 0x800 from Partition1's root handle, then opens
-        // \Device\Image and Partition0 (an empty NullDevice in the SDK) as roots of its DATA*.IDX/BIN opens: both
-        // are the extracted disc here.
         if (auto* p1 = fs->ResolvePath(R"(\Device\Harddisk0\Partition1)")) {
             if (auto* host = dynamic_cast<rex::filesystem::HostPathDevice*>(p1->device())) {
                 host->EnableRootSectorProbe();
@@ -238,9 +301,19 @@ public:
         fs->RegisterSymbolicLink(R"(\Device\Harddisk0\Partition0)", R"(\Device\Harddisk0\Partition1)");
     }
 
+    void OnPreLaunchModule() override {
+        renut::RegisterBranchThunks();  // port 688: nothing without app/src/renut_branch_thunks.inc
+#if BANJO_RENUT_RENDERER
+        if (banjo::renut_gpu::Active())
+            renut::gpu::records::PrepareBeforeGame();
+#endif
+    }
+
     void OnPostSetup() override {
-        // tekken6-nx (2026-11-15): FFmpeg WMV3 decode-rate test before the game starts (tekken_wmv3_bench, off).
-        tekken::wmv3_bench::RunIfAsked();
+        REXLOG_INFO("[build] {}", RexAppBuildStamp());  // port 193 (TFU-nx's): ties this log to its build
+        // blur-nx (2026-11-17, #220; renut-ultimate port 151): the small-block arena, blur_small_alloc_mb (32 MB by
+        // default, Blur's size; 0 in a game's toml turns it off). Before the DLC install, as Blur has it.
+        blur::small_alloc::Enable();
         // katamari-nx (2026-10-31): DLC packages in the "dlc" folder next to the NRO / exe installed before the game
         // starts (reNut upstream's installer, renut_engine/dlc_install.cpp, as banjo-nx does).
         renut::dlc::InstallPackages(runtime());
@@ -272,14 +345,54 @@ public:
 #endif
         // The PGO-instrumented build (BANJO_PGO=generate) saves its counts to pgo/ every 2 minutes (nothing otherwise).
         banjo::pgo::Start();
+        // A BOLT-instrumented NRO (docs/bolt-switch.md) saves its counters to bolt/ the same way (nothing otherwise).
+        renut::bolt::Start();
+        // Port 395 (Gears-NX): the runtime census's "[census]" lines come with Renut's 10 s line, which the emulated GPU
+        // (banjo_renderer = "emulated") never runs: with Renut off and banjo_diag_runtime_census on, a thread of its own
+        // reports them every 10 s (CG-13's census of a game on the emulated GPU).
+        bool renut_active = false;
+#if BANJO_RENUT_RENDERER
+        renut_active = banjo::renut_gpu::Active();
+#endif
+        if (!renut_active && REXCVAR_GET(banjo_diag_runtime_census)) {
+            census_reporter_ = std::thread([this] {
+                auto next = std::chrono::steady_clock::now();
+                while (!census_stop_.load(std::memory_order_relaxed)) {
+                    next += std::chrono::seconds(10);
+                    while (!census_stop_.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < next)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    if (!census_stop_.load(std::memory_order_relaxed)) banjo::CodegenChecksReport(10);
+                }
+            });
+        }
     }
 
     // The PGO-instrumented build saves its counts when the game loses focus (HOME menu): it may be closed from there.
     void OnWindowFocusChanged(bool focused) override {
-        if (!focused) banjo::pgo::DumpNow();
+        if (!focused) {
+            banjo::pgo::DumpNow();
+            renut::bolt::DumpNow();
+        }
     }
 
     void OnShutdown() override {
+        // Port 269 (2026-11-24, the Peggle 2 session's finding): the app's own dialogs go first, while the SDK's
+        // ImGuiDrawer still exists. ReXApp::OnDestroy frees the drawer right after OnShutdown, and these members
+        // were destroyed only later, in the app's destructor: each ImGuiDialog destructor calls the freed drawer's
+        // RemoveDialog, and Peggle 1's normal quit (the game ending its title) faulted at 0x0 in
+        // ImGui::IsAnyMouseDown (~GameMenuDialog -> ~ImGuiDialog -> ImGuiDrawer::ClearInput). The game menu first, as
+        // Peggle's fix; the overlays the same way. OnDestroy runs this on the UI thread, where the overlay pump records
+        // them (app_integration.cpp); port 159's close path runs it on a worker while the UI thread waits for it.
+        game_menu_.reset();
+        profiler_dialog_.reset();
+        fps_dialog_.reset();
+        // Port 395 (Gears-NX): the census reporter and the APM thread (both empty unless started).
+        census_stop_.store(true, std::memory_order_relaxed);
+        if (census_reporter_.joinable()) census_reporter_.join();
+        if (apm_thread_.joinable()) apm_thread_.join();
+#if !REX_PLATFORM_SWITCH
+        mnk_dialog_.reset();
+#endif
 #if BANJO_RENUT_RENDERER
         if (banjo::renut_gpu::Active()) renut::gpu::ShutdownRenderer();
 #endif
@@ -290,6 +403,7 @@ public:
 #endif
         renut::mnk::DetachWindow();
         banjo::pgo::Stop();
+        renut::bolt::Stop();
     }
 
     // A game_root folder next to the executable is used when no path was given.
@@ -297,14 +411,15 @@ public:
     void OnConfigurePaths(rex::PathConfig& paths) override {
 #if defined(KATAMARI_BUILTIN_CONFIG)
         // The player's settings file. Not renut.toml: the test builds' full one, left on an SD card, would override
-        // every built-in setting. tekken6-nx (2026-11-27): tekken6.toml; katamari.toml (the name before the first
-        // release, from the Beautiful Katamari port) is still read when it is the only one there.
-        const auto folder = rex::filesystem::GetExecutableFolder();
+        // every built-in setting.
+        // tekken6-nx (2026-11-27): tekken6.toml; katamari.toml (the name before the first release, from the Beautiful
+        // Katamari port) is still read when it is the only one there.
+        const auto toml_folder = rex::filesystem::GetExecutableFolder();
         std::error_code toml_ec;
-        paths.config_path = folder / "tekken6.toml";
+        paths.config_path = toml_folder / "tekken6.toml";
         if (!std::filesystem::exists(paths.config_path, toml_ec) &&
-            std::filesystem::exists(folder / "katamari.toml", toml_ec))
-            paths.config_path = folder / "katamari.toml";
+            std::filesystem::exists(toml_folder / "katamari.toml", toml_ec))
+            paths.config_path = toml_folder / "katamari.toml";
 #endif
         if (paths.game_data_root.empty()) {
             const auto folder = rex::filesystem::GetExecutableFolder();
@@ -312,6 +427,16 @@ public:
             const auto extracted = folder / "game_root";
             if (!folder.empty() && std::filesystem::is_directory(extracted, ec)) {
                 paths.game_data_root = extracted;
+            }
+        }
+        // pgr4-nx (2026-12-04): the title update's data (UPDATE:\Pgr4TitleUpdate.bin, which PGR4 opens) in an "update"
+        // folder next to the NRO / exe, as game_root, when no path was given (--update_data_root on the PC's tests).
+        if (paths.update_data_root.empty()) {
+            const auto folder = rex::filesystem::GetExecutableFolder();
+            std::error_code ec;
+            const auto update = folder / "update";
+            if (!folder.empty() && std::filesystem::is_directory(update, ec)) {
+                paths.update_data_root = update;
             }
         }
         renut::dlc::SetUserDataRoot(paths.user_data_root);  // the folder the DLC installer checks for installed ones
@@ -323,12 +448,15 @@ public:
         std::function<void(rex::PathConfig)> resume) override
     {
         StartRenutRenderer();
-        // tekken6-nx: a game folder given on the command line or in the toml is used as it is (test runs): the wizard
-        // would wait for a click, and a saved wizard config would override the given path.
-        std::error_code ec;
-        const bool paths_given = !defaults.game_data_root.empty() &&
-                                 std::filesystem::is_directory(defaults.game_data_root, ec);
-        if (!path_wizard_ || paths_given) {
+        // renut-ultimate (port 69, 2026-11-10, blur-nx): with no saved paths, a game folder given on the command line or
+        // in the toml (or the game_root next to the executable) that holds default.xex is used as given, with no wizard.
+        // Before, a new port's first PC run waited for a click on the path dialog, which looked like a hang right after
+        // the swapchain was made. Saved paths still come first, as the wizard takes them (a player's own folders).
+        std::error_code given_ec;
+        const bool given = !defaults.game_data_root.empty() &&
+                           std::filesystem::is_regular_file(defaults.game_data_root / "default.xex", given_ec) &&
+                           !PathConfigStore::TryLoad(app_name_);
+        if (!path_wizard_ || given) {
             // katamari-nx (2026-11-01): banjo_renderer = "emulated" creates no app dialogs (OnCreateDialogs), so no
             // wizard: the paths as given (the command line / the toml).
             renut::dlc::SetUserDataRoot(defaults.user_data_root);
@@ -358,4 +486,8 @@ private:
 #endif
     std::unique_ptr<FpsOverlayDialog> fps_dialog_;
     std::unique_ptr<ProfilerOverlayDialog> profiler_dialog_;
+    std::unique_ptr<blur::GameMenuDialog> game_menu_;  // blur-nx (2026-11-18)
+    std::thread census_reporter_;  // port 395 (Gears-NX): the census under the emulated GPU (OnPostSetup)
+    std::thread apm_thread_;       // port 395 (Gears-NX): the handheld GPU profile (OnPreSetup)
+    std::atomic<bool> census_stop_{false};
 };

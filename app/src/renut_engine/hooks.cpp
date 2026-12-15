@@ -6,7 +6,7 @@
 #include <rex/system/kernel_state.h>
 #include "rex_macros.h"
 #include "globals.h"
-#include <thread>
+#include "me/me_native_system.h"
 #include <rex/logging.h>
 #include <rex/graphics/flags.h>
 #include <rex/hook.h>
@@ -100,7 +100,7 @@ bool meGetResolutionParams_hook(PPCRegister& r5, PPCRegister& r6) {
 // The game's D3D wait for ring space (sub_8225D370, before each sub_82634740 check): sleeps until the native ring
 // thread advances instead of spinning (me::native::WaitRingProgress; a yield without the native renderer).
 void Optimization_Hook() {
-    std::this_thread::yield();
+    me::native::WaitRingProgress();
 }
 
 bool disable_lod() {

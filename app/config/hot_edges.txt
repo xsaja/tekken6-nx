@@ -1,1 +1,1 @@
-# tekken6-nx: empty until this game's console profile
+# tekken6-nx: busy leaves copied into their callers (tools/pgo_hot_edges.py): empty until Tekken 6's own PGO run.

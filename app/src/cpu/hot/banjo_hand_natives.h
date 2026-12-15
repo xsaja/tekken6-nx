@@ -46,13 +46,27 @@
 #endif
 
 #include "cpu/banjo_hot_common.h"
+// blur-nx (2026-11-12; port 96): the natives' fmadds / fnmsubs take the generated code's form (tools/fma_single.py
+// writes it into the pch; a file without the pch gets the same definition here).
+#ifndef REX_FMADDS
+#include <rex/ppc/fma_single.h>
+#define REX_FMADDS(a, b, c) rex::ppc::FmaddsSingle((a), (b), (c))
+#endif
 #include <rex/ppc/diet_ops.h>  // katamari-nx: rex::ppc::SingleToDoublePure
+#include <rex/ppc/vec_batch2.h>  // game-code idea 147: DpProd, DpPair, DpQuad, DpSum
+#include <rex/ppc/vec_matrix.h>  // and VecMatRow
+#include "cpu/hot/renut_pack.h"  // port 687: renut::pack::Pack2101010 (tools/pack2101010_neon.py)
 
 // katamari-nx: the in-run A/B's target in its off half (renut_engine/gpu/banjo_renut_tuning.cpp).
+#if defined(SSASR_NO_AB)
+#include "renut_engine/gpu/ssasr_no_ab.h"
+#else
 #include <atomic>
+#include <rex/latched_switch.h>  // port 459
 namespace banjo::renut_gpu {
 extern std::atomic<int> g_ab_off;
 }  // namespace banjo::renut_gpu
+#endif
 
 namespace banjo::hand {
 
@@ -84,8 +98,7 @@ enum : uint32_t {
   kXformChain = 21,  // katamari-nx (2026-11-01, rc10): sub_82277E70
   kBoxTest = 22,     // sub_82265C08
   kXlateMul = 23,    // sub_8223A970
-  kSkinGather = 24,  // tekken6-nx (2026-11-24): sub_82533C00
-  kNatives = 25
+  kNatives = 24
 };
 extern uint8_t g_state[kNatives];
 uint8_t Init(uint32_t which);
@@ -192,6 +205,37 @@ struct B16 {
 [[gnu::always_inline]] inline bool Straight(uint32_t a, uint32_t n) {
   if (uint64_t(a) + n > 0x100000000ull) return false;
   return ::banjo::hot::PhysOff(a) == ::banjo::hot::PhysOff(a + n - 1u);
+}
+
+// sasrt-nx (2026-11-11, port 74; its idea 57, sasrt-nx's of 2026-11-08): the four stvewx of one vector at e0, e0 + 4,
+// e0 + 8, e0 + 12 (e0 4-aligned), merged by tools/localize_native.py (merge_vector_stores): word j of [e0, e0 + 16) gets
+// the vector's lane 3 - (((e0 >> 2) + j) & 3) (the generated code's lane-by-address form); with the host's lane order
+// that is the vector rotated by (e0 >> 2) & 3 lanes, then one byte-swapped 16-byte store, and the four card marks of
+// the four stores (REX_CARD as this header is read: before banjo_hot_prelude.h's card runs, so they mark at once).
+// false: the logged form's run is over (nothing written).
+template <class S>
+[[gnu::always_inline]] inline bool StoreWordsOfVector(uint8_t* base, S& s, uint32_t e0, const PPCVRegister& v) {
+  if (!s.Note(e0, 16u)) return false;
+  simde__m128i h = simde_mm_load_si128((const simde__m128i*)v.u8);
+  switch ((e0 >> 2) & 3u) {
+    case 1:
+      h = simde_mm_shuffle_epi32(h, 0x93);  // lanes (3, 0, 1, 2)
+      break;
+    case 2:
+      h = simde_mm_shuffle_epi32(h, 0x4E);  // lanes (2, 3, 0, 1)
+      break;
+    case 3:
+      h = simde_mm_shuffle_epi32(h, 0x39);  // lanes (1, 2, 3, 0)
+      break;
+    default:
+      break;
+  }
+  simde_mm_storeu_si128((simde__m128i*)REX_RAW_ADDR(e0), REX_BSWAP128(h));
+  REX_CARD(e0);
+  REX_CARD(e0 + 4u);
+  REX_CARD(e0 + 8u);
+  REX_CARD(e0 + 12u);
+  return true;
 }
 
 }  // namespace detail
@@ -494,7 +538,7 @@ template <class S>
 }
 }  // namespace n_821FC1C8
 
-// XAudio's per-voice state-variable filter, sub_82B6B258 (banjo-nx 2026-10-23, on request: hand-optimise the
+// XAudio's per-voice state-variable filter, sub_82B6B258 (banjo-nx 2026-10-23, the user's request: hand-optimise the
 // audio thread; the hottest guest function of that thread, a fifth of it in the console's city profile).
 //   r3 = the filter, r4 = the voice's frame buffer. It calls XAudioFrameBuffer::GetProcessingData (0x8264E7B0), which
 //   copies the buffer's words +12, +16, +20 to its stack frame (+80): byte +81 is the channel count, +88 the samples
@@ -557,9 +601,11 @@ template <int kMode, uint32_t N>
     for (uint32_t c = 0; c < N; ++c) {
       uint8_t* at = samples + 1024u * c + 4u * i;
       const double d = double(LoadF(at) - l[c]);                        // fsubs
-      const float h = float(std::fma(dq, double(b[c]), -d));            // fnmsubs before its negation
-      b[c] = float(std::fma(ndfreq, double(h), double(b[c])));          // fmadds: freq * high + band
-      l[c] = float(std::fma(dfreq, double(b[c]), double(l[c])));        // fmadds
+      // renut-ultimate (2026-11-12, port 96): REX_FMADDS, the generated code's form of these (rounded once in single
+      // precision; tools/fma_single.py); its negated forms are (-REX_FMADDS), so h keeps its meaning.
+      const float h = float(REX_FMADDS(dq, double(b[c]), -d));          // fnmsubs before its negation
+      b[c] = float(REX_FMADDS(ndfreq, double(h), double(b[c])));        // fmadds: freq * high + band
+      l[c] = float(REX_FMADDS(dfreq, double(b[c]), double(l[c])));      // fmadds
       StoreF(at, kMode > 0 ? -h : kMode < 0 ? l[c] : b[c]);
     }
   }
@@ -667,16 +713,18 @@ template <class S>
 }
 }  // namespace n_82B6B258
 
-// XAudio's ramped channel mix, rex_XAudioMixFrameBufferChannel (banjo-nx 2026-10-23, batch 6, on request: the
+// XAudio's ramped channel mix, rex_XAudioMixFrameBufferChannel (banjo-nx 2026-10-23, batch 6, the user's request: the
 // audio mixer further): the loop of XAUDIO::CRouterEffect::Process, a sixth of the audio thread in the console's city
 // profile. r3 = the destination channel, r4 = the source channel (256 big-endian floats each), r5 = the gain at the
 // first sample (a vector, address rounded down to 16), r6 = the gain step per sample (likewise). The original (hand
 // written VMX): saves r31 at -8(r1) (a local of the copy, so 0: the save writes 0 unless the build elides it), sets the
 // flush-to-zero mode, makes the four lanes' gains g0 = gain, g1 = g0 + s, g2 = g0 + 2s, g3 = g0 + (2s + s) and the step
 // 4s = 2s + 2s, then for 16 blocks of 64 bytes loads the source's four vectors and the destination's four, computes
-// dst_k = src_k * g_k + dst_k (vmaddfp as the generated code makes it: a multiply, then an add) and stores the four, and
-// adds 4s to each gain. Here: the same operations on the same values, a block at a time in the same order (all of a
-// block's loads before its stores: the same result where the channels overlap), each guest float byte-reversed once,
+// dst_k = src_k * g_k + dst_k (vmaddfp as the generated code's REX_VMADDFP makes it, tools/vmx_float_macros.py: one fused
+// multiply-add on AArch64 with REX_VMX_FUSED_MADD (CMake SASRT_VMX_FUSED_MADD, ON), a multiply then an add without it
+// and on the PC; port 420) and stores the four, and adds 4s to each gain. Here: the same operations on the same
+// values, a block at a time in the same order (all of a block's loads before its stores: the same result where the
+// channels overlap), each guest float byte-reversed once,
 // the destination's store cards marked once for its 1024 bytes instead of at each vector store. Declined (the copy
 // runs): a channel not 16-byte aligned, a range that is not one stretch of memory.
 // Scratch not reproduced (hand.txt): r3-r10, v0-v13. r1 ends as it came.
@@ -712,20 +760,31 @@ template <class S>
   float32x4_t g2 = vaddq_f32(g0, s2);
   float32x4_t g3 = vaddq_f32(g0, vaddq_f32(s2, sv));
   const float32x4_t s4 = vaddq_f32(s2, s2);
+  // Port 420 (2026-11-30; Theft4-NX's fused XAudio mix, its U10 commit 0aff3265): vmaddfp as REX_VMADDFP makes it in
+  // this build. With REX_VMX_FUSED_MADD the generated code's vmaddfp is one fused multiply-add (rex_vmaddfp_fused_, one
+  // rounding, as the 360's), and the native made a multiply then an add: in the lanes where the two round differently
+  // the mix differed from the generated code's. Without the define (SASRT_VMX_FUSED_MADD OFF), the multiply then the
+  // add, as before. tools/tests/xaudio_mix_fma_test.cpp checks both forms.
+#if defined(REX_VMX_FUSED_MADD)
+  auto madd = [](float32x4_t a, float32x4_t g, float32x4_t b) { return vfmaq_f32(b, a, g); };
+#else
+  auto madd = [](float32x4_t a, float32x4_t g, float32x4_t b) { return vaddq_f32(vmulq_f32(a, g), b); };
+#endif
   for (uint32_t block = 0; block < 16; ++block, d += 64, p += 64) {
     const float32x4_t a0 = load(p), a1 = load(p + 16), a2 = load(p + 32), a3 = load(p + 48);
     const float32x4_t b0 = load(d), b1 = load(d + 16), b2 = load(d + 32), b3 = load(d + 48);
-    store(d, vaddq_f32(vmulq_f32(a0, g0), b0));
-    store(d + 16, vaddq_f32(vmulq_f32(a1, g1), b1));
-    store(d + 32, vaddq_f32(vmulq_f32(a2, g2), b2));
-    store(d + 48, vaddq_f32(vmulq_f32(a3, g3), b3));
+    store(d, madd(a0, g0, b0));
+    store(d + 16, madd(a1, g1, b1));
+    store(d + 32, madd(a2, g2, b2));
+    store(d + 48, madd(a3, g3, b3));
     g0 = vaddq_f32(g0, s4);
     g1 = vaddq_f32(g1, s4);
     g2 = vaddq_f32(g2, s4);
     g3 = vaddq_f32(g3, s4);
   }
 #else
-  // PC: lane by lane, each a float multiply then an add (the build does not contract them).
+  // PC: lane by lane, each a float multiply then an add (the build does not contract them; REX_VMADDFP is the unfused
+  // form off AArch64 whatever REX_VMX_FUSED_MADD says).
   auto load = [](const uint8_t* at, float out[4]) {
     for (uint32_t k = 0; k < 4; ++k)
       out[k] = audio_filter::LoadF(at + 4 * k);
@@ -811,6 +870,46 @@ namespace katamari {
 [[gnu::always_inline]] inline void PutV(PPCVRegister& r, simde__m128i v) {
   simde_mm_store_si128(reinterpret_cast<simde__m128i*>(r.u8), v);
 }
+// renut-ultimate (2026-12-13, game-code idea 147; rex/ppc/vec_matrix.h): row b of a matrix product, whose four elements the
+// original makes as dot products with the columns of a (its rows transposed by vmrghw / vmrglw): the same products and the
+// same sums in the same order, lane by lane, from a's rows as they lie. RENUT_HAND_MATRIX_DOTS: the dot products, as before.
+// Pair: vmrghw of two of those dot products, for the registers the originals leave behind.
+[[gnu::always_inline]] inline simde__m128i MatRow(simde__m128i b, simde__m128i a0, simde__m128i a1, simde__m128i a2,
+                                                  simde__m128i a3) {
+  return simde_mm_castps_si128(::rex::ppc::VecMatRow(simde_mm_castsi128_ps(b), simde_mm_castsi128_ps(a3), simde_mm_castsi128_ps(a2),
+                                                     simde_mm_castsi128_ps(a1), simde_mm_castsi128_ps(a0)));
+}
+[[gnu::always_inline]] inline simde__m128i DpPair(simde__m128i a, simde__m128i x, simde__m128i y) {
+  return simde_mm_castps_si128(::rex::ppc::DpPair(::rex::ppc::DpProd<0xFF>(simde_mm_castsi128_ps(a), simde_mm_castsi128_ps(x)),
+                                                  ::rex::ppc::DpProd<0xFF>(simde_mm_castsi128_ps(a), simde_mm_castsi128_ps(y))));
+}
+// Idea 148: one of four guest float words a signalling NaN (Snan(uint32_t) of each): a mask, all ones in its lane.
+[[gnu::always_inline]] inline simde__m128i SnanLanes(simde__m128i w) {
+  const simde__m128i exp = simde_mm_cmpeq_epi32(simde_mm_and_si128(w, simde_mm_set1_epi32(0x7FC00000)), simde_mm_set1_epi32(0x7F800000));
+  const simde__m128i none = simde_mm_cmpeq_epi32(simde_mm_and_si128(w, simde_mm_set1_epi32(0x003FFFFF)), simde_mm_setzero_si128());
+  return simde_mm_andnot_si128(none, exp);
+}
+// Any bit of m set. (Not a movemask of it: that sees the bytes' top bits only, and the box test's flags are 0x80000000 and
+// 0x40000000; the PC's guard run of 2026-12-13 found that.)
+[[gnu::always_inline]] inline bool AnyLane(simde__m128i m) {
+#if defined(__aarch64__)
+  return vmaxvq_u32(vreinterpretq_u32_s64(simde__m128i_to_neon_i64(m))) != 0;
+#else
+  return simde_mm_testz_si128(m, m) == 0;
+#endif
+}
+// The same for sixteen guest words at p, not byte-swapped: the masks are.
+[[gnu::always_inline]] inline bool SnanBytes(const uint8_t* p) {
+  const simde__m128i exp = simde_mm_set1_epi32(0x0000C07F), inf = simde_mm_set1_epi32(0x0000807F);
+  const simde__m128i mant = simde_mm_set1_epi32(int32_t(0xFFFF3F00u)), zero = simde_mm_setzero_si128();
+  simde__m128i any = zero;
+  for (int k = 0; k < 4; ++k) {
+    const simde__m128i w = simde_mm_loadu_si128(reinterpret_cast<const simde__m128i*>(p + 16 * k));
+    any = simde_mm_or_si128(any, simde_mm_andnot_si128(simde_mm_cmpeq_epi32(simde_mm_and_si128(w, mant), zero),
+                                                       simde_mm_cmpeq_epi32(simde_mm_and_si128(w, exp), inf)));
+  }
+  return AnyLane(any);
+}
 
 // The 4x4 multiply of sub_827598C0 / sub_82759780 (the same 76 instructions, the first operand's address in r3 or
 // r5): rows a0..a3 of the first matrix (transposed in registers by vmrghw / vmrglw), rows b0..b3 of the second,
@@ -829,6 +928,21 @@ template <class S>
   const uint8_t* pa = ::banjo::hot::Raw(base, a_va);
   const uint8_t* pb = ::banjo::hot::Raw(base, b_va);
   // The generated statements, in their order, on locals (vmrghw vD,vA,vB = unpackhi_epi32(vB, vA) in this layout).
+#if !defined(RENUT_HAND_MATRIX_DOTS)
+  const simde__m128i a0 = LoadV(pa), a1 = LoadV(pa + 16), a2 = LoadV(pa + 32), a3 = LoadV(pa + 48);
+  const simde__m128i b0 = LoadV(pb), b1 = LoadV(pb + 16), b2 = LoadV(pb + 32), b3 = LoadV(pb + 48);
+  // a's columns, for the registers the original leaves (v1-v10: dot products and their merges).
+  const simde__m128i t8 = simde_mm_unpackhi_epi32(a2, a0), t6 = simde_mm_unpacklo_epi32(a2, a0);
+  const simde__m128i t7 = simde_mm_unpackhi_epi32(a3, a1), t5 = simde_mm_unpacklo_epi32(a3, a1);
+  const simde__m128i c10 = simde_mm_unpackhi_epi32(t7, t8), c9 = simde_mm_unpackhi_epi32(t5, t6);
+  const simde__m128i c8 = simde_mm_unpacklo_epi32(t7, t8), c7 = simde_mm_unpacklo_epi32(t5, t6);
+  ctx.fpscr.enableFlushMode();
+  const simde__m128i v0 = MatRow(b0, a0, a1, a2, a3), v13 = MatRow(b1, a0, a1, a2, a3);
+  const simde__m128i v12 = MatRow(b2, a0, a1, a2, a3), v11 = MatRow(b3, a0, a1, a2, a3);
+  const simde__m128i v1 = Dp(b0, c8), v2 = Dp(b1, c9), v3 = Dp(b0, c9), v4 = Dp(b2, c10);
+  const simde__m128i v5 = DpPair(b2, c7, c8), v6 = DpPair(b1, c9, c10);
+  const simde__m128i v7 = Dp(b3, c7), v8 = Dp(b3, c8), v9 = Dp(b3, c9), v10 = DpPair(b3, c7, c8);
+#else
   simde__m128i v12 = LoadV(pa), v11 = LoadV(pa + 16), v10 = LoadV(pa + 32), v9 = LoadV(pa + 48);
   simde__m128i v0 = LoadV(pb), v13 = LoadV(pb + 16);
   simde__m128i v8 = simde_mm_unpackhi_epi32(v10, v12);
@@ -870,6 +984,7 @@ template <class S>
   v12 = simde_mm_unpackhi_epi32(v5, v12);
   v11 = simde_mm_unpackhi_epi32(v9, v11);
   v11 = simde_mm_unpackhi_epi32(v10, v11);
+#endif
   if (!s.Note(dst, 64)) [[unlikely]] return true;
   ::banjo::hot::Card(base, dst, 64);
   uint8_t* d = ::banjo::hot::Raw(base, dst);
@@ -915,9 +1030,13 @@ template <class S>
   if (uint32_t(dst - src - 1u) < 63u) [[unlikely]] return false;  // dst > src, dst - src < 64
   if (!detail::Straight(dst, 64) || !detail::Straight(src, 64)) [[unlikely]] return false;
   const uint8_t* p = ::banjo::hot::Raw(base, src);
+#if !defined(RENUT_HAND_SNAN_WORDS)  // game-code idea 148: the test on the words as they lie (big-endian)
+  if (katamari::SnanBytes(p)) [[unlikely]] return false;
+#else
   uint32_t nan = 0;
   for (uint32_t k = 0; k < 16; ++k) nan |= uint32_t(katamari::Snan(katamari::LoadW(p + 4 * k)));
   if (nan) [[unlikely]] return false;
+#endif
   s.Hand(kMatCopy, 64);
   if (!s.Note(dst, 64)) [[unlikely]] return true;
   ::banjo::hot::Card(base, dst, 64);
@@ -1248,7 +1367,7 @@ template <class S>
 }  // namespace n_8271FAD0
 
 // ---------------------------------------------------------------------------------------------------------------------
-// katamari-nx (2026-10-31): seven more natives, on request "hand optimise the top 7 functions of your choice".
+// katamari-nx (2026-10-31): seven more natives, the user's request "hand optimise the top 7 functions of your choice".
 // Chosen from the console profile of rc3 (builds/2026-10-31_0030_rc3_dlc_full, handheld clocks, two levels): the
 // hottest guest functions that are pure data transforms with no guest call. (The hottest of all either call other
 // guest functions, are already natives through their callees, are interlocked reference counts the guard cannot
@@ -1281,19 +1400,35 @@ namespace katamari {
 // values it holds in registers across it. Each native puts this barrier right after a switch and reads the inputs
 // of the arithmetic that must follow the switch from memory after it (and writes what must precede a switch to
 // memory before it).
+// Game-code idea 190 (2026-12-13): with the one flush mode set at each thread's start (REX_FPCR_ONE_MODE and
+// REX_FPCR_SET_AT_START) there is no switch, so nothing to keep in order: the barrier and the two below are empty. They made
+// GCC copy every pinned value that is used again (99 % of the vector register copies of Katamari's game code were the
+// transform chain's, 1.3 % of all its instructions) and read guest memory again after each.
+#if defined(REX_FPCR_ONE_MODE) && defined(REX_FPCR_SET_AT_START)
+#define KATAMARI_NO_MODE_SWITCH 1
+#endif
+#if defined(KATAMARI_NO_MODE_SWITCH)
+[[gnu::always_inline]] inline void Fence() {}
+#else
 [[gnu::always_inline]] inline void Fence() { __asm__ __volatile__("" ::: "memory"); }
+#endif
 
 // For a value that lives only in registers (a local whose address the compiler sees does not escape), the barrier
 // above does not order it: this ties the value to the point where it stands, in order with the switch.
 template <class T>
-[[gnu::always_inline]] inline void Pin(T& x) {
-#if defined(__aarch64__)
+[[gnu::always_inline]] inline void Pin([[maybe_unused]] T& x) {
+#if defined(KATAMARI_NO_MODE_SWITCH)
+#elif defined(__aarch64__)
   __asm__ __volatile__("" : "+w"(x));
 #elif defined(__x86_64__) || defined(_M_X64)
   __asm__ __volatile__("" : "+x"(x));
 #endif
 }
-[[gnu::always_inline]] inline void PinW(uint32_t& x) { __asm__ __volatile__("" : "+r"(x)); }
+[[gnu::always_inline]] inline void PinW([[maybe_unused]] uint32_t& x) {
+#if !defined(KATAMARI_NO_MODE_SWITCH)
+  __asm__ __volatile__("" : "+r"(x));
+#endif
+}
 
 }  // namespace katamari
 
@@ -1318,6 +1453,11 @@ template <class S>
   // switch comes first here and everything is read after it.
   ctx.fpscr.enableFlushMode();
   katamari::Fence();
+#if !defined(RENUT_HAND_MATRIX_DOTS)
+  const simde__m128i b0 = LoadV(pb), b1 = LoadV(pb + 16), b2 = LoadV(pb + 32), b3 = LoadV(pb + 48);
+  const simde__m128i row0 = katamari::MatRow(LoadV(pa), b0, b1, b2, b3), row1 = katamari::MatRow(LoadV(pa + 16), b0, b1, b2, b3);
+  const simde__m128i row2 = katamari::MatRow(LoadV(pa + 32), b0, b1, b2, b3), row3 = katamari::MatRow(LoadV(pa + 48), b0, b1, b2, b3);
+#else
   simde__m128i v11 = LoadV(pb), v0 = LoadV(pa), v10 = LoadV(pb + 16), v9 = LoadV(pb + 32), v8 = LoadV(pb + 48);
   simde__m128i v5 = simde_mm_unpacklo_epi32(v9, v11);
   simde__m128i v7 = simde_mm_unpackhi_epi32(v9, v11);
@@ -1359,6 +1499,7 @@ template <class S>
   v0 = simde_mm_unpackhi_epi32(v8, v11);
   const simde__m128i row2 = simde_mm_unpackhi_epi32(v10, v13);
   const simde__m128i row3 = simde_mm_unpackhi_epi32(v12, v0);
+#endif
   if (!s.Note(dst, 64)) [[unlikely]] return true;
   ::banjo::hot::Card(base, dst, 64);
   uint8_t* d = ::banjo::hot::Raw(base, dst);
@@ -1443,12 +1584,15 @@ template <class S>
   const double yy = ::rex::ppc::MulSingleAnyMode(y, y);
   const double x = ::rex::ppc::SingleToDoubleAnyMode(katamari::LoadW(pp));
   const double z = SingleToDoublePure(katamari::LoadW(pp + 8));
+  // renut-ultimate (2026-11-12, port 96): the rounding is REX_FMADDS (the generated code's fmadds form); the exact
+  // sums still decide the declines (a denormal sum: rounding is monotonic, so REX_FMADDS's result is a normal float
+  // or zero exactly where the exact sum is).
   const double s1 = std::fma(x, x, yy);
   if (s1 != 0.0 && std::fabs(s1) < 0x1p-126) [[unlikely]] return false;
-  const double xy = katamari::Round1(s1);
+  const double xy = REX_FMADDS(x, x, yy);
   const double s2 = std::fma(z, z, xy);
   if (s2 != 0.0 && std::fabs(s2) < 0x1p-126) [[unlikely]] return false;
-  const double dist = REX_FSQRTS(katamari::Round1(s2));
+  const double dist = REX_FSQRTS(REX_FMADDS(z, z, xy));
   // The diagonal (fsubs with the flush mode off).
   const double d0 = ::rex::ppc::SubSingleAnyMode(SingleToDoublePure(katamari::LoadW(pb + 16)),
                                                  SingleToDoublePure(katamari::LoadW(pb)));
@@ -1540,11 +1684,12 @@ template <class S>
     const double x = ::rex::ppc::SingleToDoublePure(katamari::LoadW(pi));
     const double y = ::rex::ppc::SingleToDoublePure(katamari::LoadW(pi + 4));
     const double z = ::rex::ppc::SingleToDoublePure(katamari::LoadW(pi + 8));
-    const double ox = Round1(std::fma(m0, x, Round1(std::fma(m32, z, REX_FMULS(m16, y)))));
+    // renut-ultimate (2026-11-12, port 96): the fmadds as REX_FMADDS (the generated code's form)
+    const double ox = REX_FMADDS(m0, x, REX_FMADDS(m32, z, REX_FMULS(m16, y)));
     katamari::StoreW(po, katamari::FloatBits(ox));
-    const double oy = Round1(std::fma(x, m4, Round1(std::fma(m36, z, REX_FMULS(m20, y)))));
+    const double oy = REX_FMADDS(x, m4, REX_FMADDS(m36, z, REX_FMULS(m20, y)));
     katamari::StoreW(po + 4, katamari::FloatBits(oy));
-    const double oz = Round1(std::fma(y, m24, Round1(std::fma(m8, x, REX_FMULS(z, m40)))));
+    const double oz = REX_FMADDS(y, m24, REX_FMADDS(m8, x, REX_FMULS(z, m40)));
     katamari::StoreW(po + 8, katamari::FloatBits(oz));
   }
   return true;
@@ -1600,10 +1745,11 @@ template <class S>
     const double x = ::rex::ppc::SingleToDoublePure(katamari::LoadW(pi));
     const double y = ::rex::ppc::SingleToDoublePure(katamari::LoadW(pi + 4));
     const double z = ::rex::ppc::SingleToDoublePure(katamari::LoadW(pi + 8));
-    const double ox = REX_FADDS(Round1(std::fma(m0, x, Round1(std::fma(m32, z, REX_FMULS(m16, y))))), m48);
-    const double oy = REX_FADDS(Round1(std::fma(m4, x, Round1(std::fma(m36, z, REX_FMULS(m20, y))))), m52);
-    const double oz = REX_FADDS(Round1(std::fma(m8, x, Round1(std::fma(m40, z, REX_FMULS(m24, y))))), m56);
-    double w = REX_FADDS(Round1(std::fma(m44, z, Round1(std::fma(m12, x, REX_FMULS(m28, y))))), m60);
+    // renut-ultimate (2026-11-12, port 96): the fmadds as REX_FMADDS (the generated code's form)
+    const double ox = REX_FADDS(REX_FMADDS(m0, x, REX_FMADDS(m32, z, REX_FMULS(m16, y))), m48);
+    const double oy = REX_FADDS(REX_FMADDS(m4, x, REX_FMADDS(m36, z, REX_FMULS(m20, y))), m52);
+    const double oz = REX_FADDS(REX_FMADDS(m8, x, REX_FMADDS(m40, z, REX_FMULS(m24, y))), m56);
+    double w = REX_FADDS(REX_FMADDS(m44, z, REX_FMADDS(m12, x, REX_FMULS(m28, y))), m60);
     if (w == one) {
       katamari::StoreW(po, katamari::FloatBits(ox));
       katamari::StoreW(po + 4, katamari::FloatBits(oy));
@@ -1677,15 +1823,15 @@ template <class S>
     uint8_t* wr = body + write_slot;
     // Positions (three) and rotation (four): slot + rate x dt, in the original's order.
     for (uint32_t c = 0; c < 7; ++c) {
-      const double v = Round1(std::fma(F(body + 64 + 4 * c), dt, F(rd + 4 * c)));
+      const double v = REX_FMADDS(F(body + 64 + 4 * c), dt, F(rd + 4 * c));  // port 96: the generated form
       katamari::StoreW(wr + 4 * c, katamari::FloatBits(v));
     }
     const double q1 = F(wr + 4);
     double sum = REX_FMULS(q1, q1);
     const double q0 = F(wr), q2 = F(wr + 8), q3 = F(wr + 12);
-    sum = Round1(std::fma(q0, q0, sum));
-    sum = Round1(std::fma(q2, q2, sum));
-    sum = Round1(std::fma(q3, q3, sum));
+    sum = REX_FMADDS(q0, q0, sum);  // renut-ultimate (2026-11-12, port 96): the fmadds as REX_FMADDS
+    sum = REX_FMADDS(q2, q2, sum);
+    sum = REX_FMADDS(q3, q3, sum);
     const double inv = REX_FDIVS(one, REX_FSQRTS(sum));
     katamari::StoreW(wr, katamari::FloatBits(REX_FMULS(q0, inv)));
     katamari::StoreW(wr + 4, katamari::FloatBits(REX_FMULS(q1, inv)));
@@ -1725,7 +1871,7 @@ template <class S>
   const double shifted = double(float(signed_pi + angle));
   const double turns = REX_FMULS(shifted, double(std::bit_cast<float>(uint32_t(REX_RO_U32(0x82005148, 0x3E22F983)))));
   const double whole = double(float(double(int64_t(int32_t(::rex::ppc::fctiwz(turns))))));
-  const double r = double(float(-std::fma(whole, two_pi, -angle)));
+  const double r = (-REX_FMADDS(whole, two_pi, -angle));  // fnmsubs (port 96: the generated form)
   const double r2 = REX_FMULS(r, r);
   const double r3 = REX_FMULS(r2, r);
   // The three stfs with the mode still off (a denormal single would be flushed by the conversion with it on).
@@ -1783,8 +1929,36 @@ REXCVAR_DECLARE(bool, banjo_cpu_verify);  // banjo_enhancements.cpp: every CPU e
 
 namespace banjo::hand {
 
+// renut-ultimate (2026-12-13, game-code idea 188; tools/hand_live_out.py): the registers anything reads after a native's
+// guest function returns, proven over the whole program (tools/reg_liveness.py; what the machine copies go by). In the form
+// that runs (Fast) a native leaves those only, so the work for the others goes away with them; the forms the guard and
+// the checks compare leave everything, as does RENUT_HAND_ALL_REGISTERS (CMake RENUT_HAND_LIVE_ONLY=OFF).
+template <uint32_t F>
+struct HandLive {
+  static constexpr uint32_t r = 0xFFFFFFFFu, f = 0xFFFFFFFFu, v = 0xFFFFFFFFu;
+};
+}  // namespace banjo::hand
+#if !defined(RENUT_HAND_ALL_REGISTERS) && __has_include("hand_live_out.h")
+#include "hand_live_out.h"  // app/generated
+#endif
+namespace banjo::hand {
+// A build with the guard's forms (the PC) compares the form that runs too, byte for byte, so there a native that a copy can
+// hold leaves everything (kGuarded); the transform chain, which no guard can compare, has its own check of its lean form.
+#if !defined(BANJO_HOT_GUARD_FORMS) || BANJO_HOT_GUARD_FORMS
+inline constexpr bool kGuarded = true;
+#else
+inline constexpr bool kGuarded = false;
+#endif
+template <uint32_t F, bool All>
+inline constexpr uint32_t kLeaveV = All ? 0xFFFFFFFFu : HandLive<F>::v;
+#if defined(RENUT_HAND_ALL_REGISTERS)
+inline constexpr bool kLeaveFrames = true;
+#else
+inline constexpr bool kLeaveFrames = false;  // a native's dead stack frame (below the caller's r1) in the form that runs
+#endif
+
 // ---------------------------------------------------------------------------------------------------------------------
-// katamari-nx (2026-11-01, on request after the rc9 console run: "optimise these two sub_82277E70 and
+// katamari-nx (2026-11-01, the user's request after the rc9 console run: "optimise these two sub_82277E70 and
 // sub_822683D0 by hand"). docs/katamari-notes.md, "rc10".
 
 // sub_82277E70 - an object's world transform (25 % of the main thread in the rc9 run's slowest stage, the M71_KDXSE
@@ -1854,6 +2028,11 @@ constexpr uint32_t kZeroVa = 0x82000B34u;      // and the zero the original stor
   return simde_mm_set_epi32(int32_t(w0), int32_t(w1), int32_t(w2), int32_t(w3));
 }
 [[gnu::always_inline]] inline bool Snan(const M4& m) {
+#if !defined(RENUT_HAND_SNAN_WORDS)  // game-code idea 148
+  V any4 = katamari::SnanLanes(m.r[0]);
+  for (int r = 1; r < 4; ++r) any4 = simde_mm_or_si128(any4, katamari::SnanLanes(m.r[r]));
+  return katamari::AnyLane(any4);
+#endif
   uint32_t any = 0;
   for (int r = 0; r < 4; ++r)
     for (int k = 0; k < 4; ++k) any |= uint32_t(katamari::Snan(Word(m, r, k)));
@@ -1863,6 +2042,32 @@ constexpr uint32_t kZeroVa = 0x82000B34u;      // and the zero the original stor
 // katamari::MatMul's statements on registers: out = a x b (a the first operand: the rows at r3 for sub_827598C0),
 // with the fourteen vector registers it leaves when regs is given. The flush mode must be on.
 [[gnu::always_inline]] inline M4 MatMulRegs(const M4& a, const M4& b, V* regs) {
+#if !defined(RENUT_HAND_MATRIX_DOTS)
+  // game-code idea 147: the rows without the transposition; the columns and the dot products only for the registers.
+  M4 o;
+  for (int k = 0; k < 4; ++k) o.r[k] = katamari::MatRow(b.r[k], a.r[0], a.r[1], a.r[2], a.r[3]);
+  if (regs) {
+    const V t8 = simde_mm_unpackhi_epi32(a.r[2], a.r[0]), t6 = simde_mm_unpacklo_epi32(a.r[2], a.r[0]);
+    const V t7 = simde_mm_unpackhi_epi32(a.r[3], a.r[1]), t5 = simde_mm_unpacklo_epi32(a.r[3], a.r[1]);
+    const V c10 = simde_mm_unpackhi_epi32(t7, t8), c9 = simde_mm_unpackhi_epi32(t5, t6);
+    const V c8 = simde_mm_unpacklo_epi32(t7, t8), c7 = simde_mm_unpacklo_epi32(t5, t6);
+    regs[0] = o.r[0];
+    regs[1] = katamari::Dp(b.r[0], c8);
+    regs[2] = katamari::Dp(b.r[1], c9);
+    regs[3] = katamari::Dp(b.r[0], c9);
+    regs[4] = katamari::Dp(b.r[2], c10);
+    regs[5] = katamari::DpPair(b.r[2], c7, c8);
+    regs[6] = katamari::DpPair(b.r[1], c9, c10);
+    regs[7] = katamari::Dp(b.r[3], c7);
+    regs[8] = katamari::Dp(b.r[3], c8);
+    regs[9] = katamari::Dp(b.r[3], c9);
+    regs[10] = katamari::DpPair(b.r[3], c7, c8);
+    regs[11] = o.r[3];
+    regs[12] = o.r[2];
+    regs[13] = o.r[1];
+  }
+  return o;
+#else
   using katamari::Dp;
   V v12 = a.r[0], v11 = a.r[1], v10 = a.r[2], v9 = a.r[3];
   V v0 = b.r[0], v13 = b.r[1];
@@ -1921,6 +2126,7 @@ constexpr uint32_t kZeroVa = 0x82000B34u;      // and the zero the original stor
     regs[13] = v13;
   }
   return {{v0, v13, v12, v11}};
+#endif
 }
 
 // n_82759D20's matrix: the identity with the last row (x, y, z, 1), the words as they are.
@@ -1941,9 +2147,10 @@ constexpr uint32_t kZeroVa = 0x82000B34u;      // and the zero the original stor
   katamari::Pin(m0); katamari::Pin(m4); katamari::Pin(m8); katamari::Pin(m16); katamari::Pin(m20);
   katamari::Pin(m24); katamari::Pin(m32); katamari::Pin(m36); katamari::Pin(m40);
   katamari::Pin(x); katamari::Pin(y); katamari::Pin(z);
-  double ox = Round1(std::fma(m0, x, Round1(std::fma(m32, z, REX_FMULS(m16, y)))));
-  double oy = Round1(std::fma(x, m4, Round1(std::fma(m36, z, REX_FMULS(m20, y)))));
-  double oz = Round1(std::fma(y, m24, Round1(std::fma(m8, x, REX_FMULS(z, m40)))));
+  // renut-ultimate (2026-11-12, port 96): the fmadds as REX_FMADDS (the generated code's form)
+  double ox = REX_FMADDS(m0, x, REX_FMADDS(m32, z, REX_FMULS(m16, y)));
+  double oy = REX_FMADDS(x, m4, REX_FMADDS(m36, z, REX_FMULS(m20, y)));
+  double oz = REX_FMADDS(y, m24, REX_FMADDS(m8, x, REX_FMULS(z, m40)));
   katamari::Pin(ox); katamari::Pin(oy); katamari::Pin(oz);
   out[0] = katamari::FloatBits(ox);
   out[1] = katamari::FloatBits(oy);
@@ -2208,7 +2415,12 @@ inline void Reference(PPCContext& ctx, uint8_t* base, const Entry& e) {
 // THE REGISTER PATH. false = not covered and nothing written (the reference path runs instead). The four paths are
 // the copy's: x = the object at +1728 is set and byte 1678 is not 0 (paths 1 and 2), b = the parent at +1788 (paths 1
 // and 3 have one).
+// All: every register and every byte of the original's stack frame, for the check; else (game-code idea 188) the live
+// registers and what lies outside the frame, which is gone when the function returns.
+template <bool All>
 inline bool Registers(PPCContext& ctx, uint8_t* base, const Entry& e) {
+  constexpr uint32_t kV = kLeaveV<0x82277E70u, All>;
+  constexpr bool kFrame = All || kLeaveFrames;
   using katamari::KOn;
   using katamari::Overlap;
   using katamari::Pin;
@@ -2355,7 +2567,8 @@ inline bool Registers(PPCContext& ctx, uint8_t* base, const Entry& e) {
     tmp = last;
     last = MatMulRegs(tr, tmp, regs);
   }
-  for (auto& r : regs) Pin(r);
+  for (int k = 0; k < 14; ++k)
+    if (kV >> k & 1) Pin(regs[k]);
   PinM(r30), PinM(last), PinM(tmp);
   if (x && b == 0) {  // path 2: the original rewrites the last row of o + 1596 from o + 1504 and its own w
     last.r[3] = Row(QuietSingleBits(first[0]), QuietSingleBits(first[1]), QuietSingleBits(first[2]),
@@ -2369,23 +2582,29 @@ inline bool Registers(PPCContext& ctx, uint8_t* base, const Entry& e) {
   Card(base, O + 320, 64);
   StoreM(base, O + 1596, last);
   Card(base, O + 1596, 64);
-  StoreM(base, F + 80, tmp);  // the last translate call's frame: its copy of the matrix, then its saves
-  Card(base, F + 80, 64);
-  TranslateFrame(ctx, base, R);
+  if constexpr (kFrame) {
+    StoreM(base, F + 80, tmp);  // the last translate call's frame: its copy of the matrix, then its saves
+    Card(base, F + 80, 64);
+    TranslateFrame(ctx, base, R);
+  } else {
+    ctx.lr = uint64_t(uint32_t(ctx.lr));  // TranslateFrame's
+  }
   if (x) {
-    for (uint32_t k = 0; k < 3; ++k) katamari::StoreW(sp + 96 + 4 * k, o96[k]);
-    Card(base, R + 96, 12);
-    StoreM(base, R + 160, s);
-    Card(base, R + 160, 64);
+    if constexpr (kFrame) {
+      for (uint32_t k = 0; k < 3; ++k) katamari::StoreW(sp + 96 + 4 * k, o96[k]);
+      Card(base, R + 96, 12);
+      StoreM(base, R + 160, s);
+      Card(base, R + 160, 64);
+    }
     uint8_t* p = ::banjo::hot::Raw(base, O + 1504);
     for (uint32_t k = 0; k < 3; ++k) katamari::StoreW(p + 4 * k, first[k]);
     Card(base, O + 1504, 12);
-    if (b != 0) {
+    if (kFrame && b != 0) {
       for (uint32_t k = 0; k < 3; ++k) katamari::StoreW(sp + 80 + 4 * k, vec_kept[k]);
       for (uint32_t k = 0; k < 3; ++k) katamari::StoreW(sp + 128 + 4 * k, aux[k]);
       if (turned) Card(base, R + 128, 12);
     }
-  } else if (b != 0) {
+  } else if (kFrame && b != 0) {
     for (uint32_t k = 0; k < 3; ++k) katamari::StoreW(sp + 112 + 4 * k, vec_kept[k]);
     for (uint32_t k = 0; k < 3; ++k) katamari::StoreW(sp + 144 + 4 * k, aux[k]);
     if (turned) Card(base, R + 144, 12);
@@ -2410,7 +2629,8 @@ inline bool Registers(PPCContext& ctx, uint8_t* base, const Entry& e) {
   ctx.r10.s64 = 32;
   PPCVRegister* v[14] = {&ctx.v0, &ctx.v1, &ctx.v2, &ctx.v3, &ctx.v4, &ctx.v5, &ctx.v6,
                          &ctx.v7, &ctx.v8, &ctx.v9, &ctx.v10, &ctx.v11, &ctx.v12, &ctx.v13};
-  for (int k = 0; k < 14; ++k) katamari::PutV(*v[k], regs[k]);
+  for (int k = 0; k < 14; ++k)
+    if (kV >> k & 1) katamari::PutV(*v[k], regs[k]);
   if (x && b == 0) {
     ctx.f13.f64 = SingleToDoublePure(first[0]);
     ctx.f12.f64 = SingleToDoublePure(first[1]);
@@ -2439,16 +2659,43 @@ inline bool Check(PPCContext& ctx, uint8_t* base, const Entry& e) {
   for (uint32_t k = 0, off = 0; k < 5; off += len[k], ++k) std::memcpy(before + off, ::banjo::hot::Raw(base, at[k]), len[k]);
   const uint32_t hw = ctx.fpscr.getcsr();
   PPCContext c = ctx;
-  if (!Registers(c, base, e)) return false;
+  if (!Registers<true>(c, base, e)) return false;
   const uint32_t hw_fast = c.fpscr.getcsr();
   for (uint32_t k = 0, off = 0; k < 5; off += len[k], ++k) {
     std::memcpy(fast + off, ::banjo::hot::Raw(base, at[k]), len[k]);
     std::memcpy(::banjo::hot::Raw(base, at[k]), before + off, len[k]);
   }
+  // Game-code idea 188: the form that runs (the live registers, no frame), from the same state, against the full form: the
+  // four ranges outside the frame and every live register.
+  std::string diff;
+  ctx.fpscr.setcsr(hw);
+  PPCContext lean = ctx;
+  if (!Registers<false>(lean, base, e)) diff = "the form that runs declined";
+  for (uint32_t k = 0, off = 0; k < 5; off += len[k], ++k) {
+    if (k < 4 && diff.empty() && std::memcmp(fast + off, ::banjo::hot::Raw(base, at[k]), len[k]) != 0)
+      diff = fmt::format("the form that runs leaves other bytes in the range at {:#010x}", at[k]);
+    std::memcpy(::banjo::hot::Raw(base, at[k]), before + off, len[k]);
+  }
+  {
+    using Live = HandLive<0x82277E70u>;
+    const PPCRegister* ra[11] = {&c.r0, &c.r1, &c.r2, &c.r3, &c.r4, &c.r5, &c.r6, &c.r7, &c.r8, &c.r9, &c.r10};
+    const PPCRegister* rb[11] = {&lean.r0, &lean.r1, &lean.r2, &lean.r3, &lean.r4, &lean.r5, &lean.r6, &lean.r7, &lean.r8, &lean.r9, &lean.r10};
+    for (int k = 0; k < 11 && diff.empty(); ++k)
+      if ((Live::r >> k & 1) && ra[k]->u64 != rb[k]->u64) diff = fmt::format("the form that runs leaves another r{}", k);
+    const PPCRegister* fa[3] = {&c.f11, &c.f12, &c.f13};
+    const PPCRegister* fb[3] = {&lean.f11, &lean.f12, &lean.f13};
+    for (int k = 0; k < 3 && diff.empty(); ++k)
+      if ((Live::f >> (11 + k) & 1) && fa[k]->u64 != fb[k]->u64) diff = fmt::format("the form that runs leaves another f{}", 11 + k);
+    const PPCVRegister* xa[14] = {&c.v0, &c.v1, &c.v2, &c.v3, &c.v4, &c.v5, &c.v6, &c.v7, &c.v8, &c.v9, &c.v10, &c.v11, &c.v12, &c.v13};
+    const PPCVRegister* xb[14] = {&lean.v0, &lean.v1, &lean.v2, &lean.v3, &lean.v4, &lean.v5, &lean.v6, &lean.v7, &lean.v8, &lean.v9, &lean.v10, &lean.v11, &lean.v12, &lean.v13};
+    for (int k = 0; k < 14 && diff.empty(); ++k)
+      if ((Live::v >> k & 1) && std::memcmp(xa[k]->u8, xb[k]->u8, 16) != 0) diff = fmt::format("the form that runs leaves another v{}", k);
+    if (diff.empty() && (c.lr != lean.lr || (c.fpscr.csr ^ lean.fpscr.csr) & ::rex::ppc::FPSCRRegister::GuestMask))
+      diff = "the form that runs leaves another lr or flush mode";
+  }
   ctx.fpscr.setcsr(hw);
   Reference(ctx, base, e);
   const uint32_t hw_ref = ctx.fpscr.getcsr();
-  std::string diff;
   for (uint32_t k = 0, off = 0; k < 5 && diff.empty(); off += len[k], ++k) {
     const uint8_t* now = ::banjo::hot::Raw(base, at[k]);
     for (uint32_t i = 0; i < len[k]; ++i)
@@ -2507,11 +2754,17 @@ inline bool Check(PPCContext& ctx, uint8_t* base, const Entry& e) {
   sub_82275268(ctx, base);
   const Entry e{r31, ctx.r1, ctx.f11, ctx.f12, ctx.f13, ctx.lr};
   if (!g_off.load(std::memory_order_relaxed)) {
-    static const bool verify = REXCVAR_GET(katamari_hand_transform_chain_verify) || REXCVAR_GET(banjo_cpu_verify);
-    const uint32_t n = g_calls.fetch_add(1, std::memory_order_relaxed);
+    // Port 459: latched without a guard (a hot function: a load-acquire a call before).
+    static std::atomic<int8_t> verify_latch{0};
+    const bool verify = ::rex::LatchedFlag(
+        verify_latch, [] { return REXCVAR_GET(katamari_hand_transform_chain_verify) || REXCVAR_GET(banjo_cpu_verify); });
+    // (game-code idea 188: a load and a store, not an atomic add: 0.3 % of Katamari's main thread on the console. Two
+    // threads here at once may count one call for two.)
+    const uint32_t n = g_calls.load(std::memory_order_relaxed);
+    g_calls.store(n + 1, std::memory_order_relaxed);
     if (verify || n < 2000 || (n & 255) == 0) {
       if (Check(ctx, base, e)) return true;
-    } else if (Registers(ctx, base, e)) {
+    } else if (Registers<false>(ctx, base, e)) {
       return true;
     }
   }
@@ -2562,16 +2815,24 @@ template <class S>
   if (n_82277E70::Snan(old)) [[unlikely]] return false;
   s.Hand(kXlateMul, 64);
   if (!s.Note(r1 - 24, 24) || !s.Note(f, 4) || !s.Note(f + 80, 64) || !s.Note(m, 64)) [[unlikely]] return true;
-  n_82277E70::TranslateFrame(ctx, base, r1);
-  n_82277E70::StoreM(base, f + 80, old);
-  ::banjo::hot::Card(base, f + 80, 64);
+  // Game-code idea 188: in the form that runs, the live registers only and no dead frame (f: gone at the return).
+  constexpr bool kAll = kGuarded || !std::is_same_v<S, ::banjo::hot::Fast>;
+  constexpr uint32_t kV = kLeaveV<0x8223A970u, kAll>;
+  if constexpr (kAll || kLeaveFrames) {
+    n_82277E70::TranslateFrame(ctx, base, r1);
+    n_82277E70::StoreM(base, f + 80, old);
+    ::banjo::hot::Card(base, f + 80, 64);
+  } else {
+    ctx.lr = uint64_t(uint32_t(ctx.lr));
+  }
   ctx.fpscr.enableFlushMode();
   katamari::Fence();
   n_82277E70::PinM(old);
   for (auto& w : vec) katamari::PinW(w);
   n_82277E70::V regs[14];
   n_82277E70::M4 r = n_82277E70::MatMulRegs(n_82277E70::Translation(one, zero, vec), old, regs);
-  for (auto& x : regs) katamari::Pin(x);
+  for (int k = 0; k < 14; ++k)
+    if (kV >> k & 1) katamari::Pin(regs[k]);
   n_82277E70::PinM(r);
   ::banjo::hot::Card(base, m, 64);
   n_82277E70::StoreM(base, m, r);
@@ -2581,7 +2842,8 @@ template <class S>
   ctx.r10.s64 = 32;
   PPCVRegister* vr[14] = {&ctx.v0, &ctx.v1, &ctx.v2, &ctx.v3, &ctx.v4, &ctx.v5, &ctx.v6,
                           &ctx.v7, &ctx.v8, &ctx.v9, &ctx.v10, &ctx.v11, &ctx.v12, &ctx.v13};
-  for (int k = 0; k < 14; ++k) katamari::PutV(*vr[k], regs[k]);
+  for (int k = 0; k < 14; ++k)
+    if (kV >> k & 1) katamari::PutV(*vr[k], regs[k]);
   PPCRegister fr = ctx.r1;
   fr.u32 = f;
   ctx.r4.s64 = fr.s64 + 80;
@@ -2627,7 +2889,7 @@ using V = simde__m128i;
 [[gnu::always_inline]] inline V Hi(V a, V b) { return simde_mm_unpackhi_epi32(a, b); }
 [[gnu::always_inline]] inline V Lo(V a, V b) { return simde_mm_unpacklo_epi32(a, b); }
 
-[[gnu::always_inline]] inline void PrefetchNext(uint8_t* base, uint32_t corners) {
+[[gnu::always_inline, maybe_unused]] inline void PrefetchNext(uint8_t* base, uint32_t corners) {
   if ((corners & 0xFFFu) + 336u > 0x1000u) return;  // the link is on another page: not read
   const uint32_t next = katamari::LoadW(::banjo::hot::Raw(base, corners + 332));
   if (next == 0) return;
@@ -2643,7 +2905,15 @@ template <class S>
   if (!detail::Straight(r1 - 16, 16 + 152)) [[unlikely]] return false;
   const uint32_t corners = katamari::LoadW(::banjo::hot::Raw(base, r1 + 148));
   if (!detail::Straight(corners & ~0xFu, 8 * 16)) [[unlikely]] return false;
-  if constexpr (std::is_same_v<S, ::banjo::hot::Fast>) PrefetchNext(base, corners);
+  // What the walk over the objects reads next: the game's rule at this load (tools/prefetch_ahead.py; the census charges the
+  // corners' lines to it), or without rules the next object through its link.
+  if constexpr (std::is_same_v<S, ::banjo::hot::Fast>) {
+#if defined(RENUT_PREFETCH_AHEAD) && defined(REX_PF_SITE_82265D50)
+    REX_PF_SITE_82265D50(corners);
+#else
+    PrefetchNext(base, corners);
+#endif
+  }
   s.Hand(kBoxTest, 8 * 16);
   // The argument stores (std r3-r10 to the caller's parameter area, 16 .. 79), in the copy's order.
   if (!s.Note(r1 + 16, 64)) [[unlikely]] return true;
@@ -2652,14 +2922,25 @@ template <class S>
     const uint64_t be = __builtin_bswap64(v);
     std::memcpy(sp + off, &be, 8);
   };
-  std64(64, ctx.r9.u64);
-  std64(72, ctx.r10.u64);
-  std64(56, ctx.r8.u64);
-  std64(16, ctx.r3.u64);
-  std64(24, ctx.r4.u64);
-  std64(32, ctx.r5.u64);
-  std64(40, ctx.r6.u64);
-  std64(48, ctx.r7.u64);
+  // Game-code idea 188: the form that runs leaves the live registers only, and not the parameter area (this function's own,
+  // dead at its return) nor the last corner at r1 - 16.
+  constexpr bool kAll = kGuarded || !std::is_same_v<S, ::banjo::hot::Fast>;
+  constexpr uint32_t kV = kLeaveV<0x82265C08u, kAll>;
+  constexpr bool kFrame = kAll || kLeaveFrames;
+  if constexpr (kFrame) {
+    std64(64, ctx.r9.u64);
+    std64(72, ctx.r10.u64);
+    std64(56, ctx.r8.u64);
+    std64(16, ctx.r3.u64);
+    std64(24, ctx.r4.u64);
+    std64(32, ctx.r5.u64);
+    std64(40, ctx.r6.u64);
+    std64(48, ctx.r7.u64);
+  }
+  // The matrix those stores make, from the registers: a 16-byte load of two 8-byte stores just made waits for both to
+  // reach the cache on the A57 (no forwarding).
+  const V arg0 = simde_mm_set_epi64x(ctx.r3.s64, ctx.r4.s64), arg1 = simde_mm_set_epi64x(ctx.r5.s64, ctx.r6.s64);
+  const V arg2 = simde_mm_set_epi64x(ctx.r7.s64, ctx.r8.s64), arg3 = simde_mm_set_epi64x(ctx.r9.s64, ctx.r10.s64);
   // The static constant (0xC0000000 x3, 0) at 0x82C64EF0, built on the first call (flag bit 0 of 0x82C64F00).
   PPCRegister r8;
   r8.s64 = int64_t(-2100953088) + 20208;
@@ -2680,12 +2961,12 @@ template <class S>
     v13 = LdV(base, 0x82C64EF0u);
   }
   // The pre-loop part, as the copy's statements.
-  V v0 = LdV(base, r1 + 48);
-  V v10 = LdV(base, r1 + 16);
+  V v0 = arg2;
+  V v10 = arg0;
   V v12 = Hi(v0, v10);
   v10 = Lo(v0, v10);
-  V v8 = LdV(base, r1 + 64);
-  V v7 = LdV(base, r1 + 32);
+  V v8 = arg3;
+  V v7 = arg1;
   V v11 = Hi(v8, v7);
   V v6 = Lo(v8, v7);
   v0 = Hi(v11, v12);
@@ -2695,7 +2976,60 @@ template <class S>
   v10 = Lo(v6, v10);
   ctx.fpscr.enableFlushMode();
   katamari::Fence();
+#if !defined(RENUT_HAND_MATRIX_DOTS)
+  katamari::Pin(v9), katamari::Pin(v10), katamari::Pin(v11);
+#else
   katamari::Pin(v0), katamari::Pin(v9), katamari::Pin(v10), katamari::Pin(v11), katamari::Pin(v12);
+#endif
+#if !defined(RENUT_HAND_MATRIX_DOTS)
+  V v5;
+  // game-code idea 147 (katamari::MatRow): the product's rows and each corner's transform without the transpositions and
+  // without pairwise adds; the dot products only for the registers the original leaves. m0..m3: the product's rows.
+  const V a0 = arg0, a1 = arg1, a2 = arg2, a3 = arg3;
+  const V b1 = LdV(base, r1 + 96);
+  V m0 = katamari::MatRow(v9, a0, a1, a2, a3), m1 = katamari::MatRow(b1, a0, a1, a2, a3);
+  V m2 = katamari::MatRow(LdV(base, r1 + 112), a0, a1, a2, a3), m3 = katamari::MatRow(LdV(base, r1 + 128), a0, a1, a2, a3);
+  const V v1 = Dp(b1, v10), v2 = Dp(v9, v11);
+  const V v3 = simde_mm_setzero_si128();  // REX_RO_V128(0x82012ED0, 0, 0): the constant all zero
+  const V sign = simde_mm_set1_epi32(int(0x80000000)), bit30 = simde_mm_set1_epi32(int(0x40000000));
+  const uint8_t* pc = ::banjo::hot::Raw(base, corners & ~0xFu);
+  uint32_t r9 = 8, r10 = 0, r3 = 1;
+  V corner{}, t{};
+  // The corner's lane 0 (the guest's word 3) is 1.0 every time: its product with m3 once.
+  V one = simde_mm_set1_epi32(0x3F800000);
+  katamari::Pin(one);
+  const simde__m128 w3 = simde_mm_mul_ps(simde_mm_castsi128_ps(one), simde_mm_castsi128_ps(m3));
+  for (;;) {
+    corner = REX_BSWAP128(simde_mm_load_si128(reinterpret_cast<const V*>(pc)));
+    pc += 16;
+    const simde__m128 c = simde_mm_castsi128_ps(corner);
+    const simde__m128 lo = simde_mm_add_ps(w3, simde_mm_mul_ps(::rex::ppc::VecSplatLane<1>(c), simde_mm_castsi128_ps(m2)));
+    const simde__m128 hi = simde_mm_add_ps(simde_mm_mul_ps(::rex::ppc::VecSplatLane<2>(c), simde_mm_castsi128_ps(m1)),
+                                           simde_mm_mul_ps(::rex::ppc::VecSplatLane<3>(c), simde_mm_castsi128_ps(m0)));
+    const simde__m128 out = simde_mm_add_ps(lo, hi);
+    t = simde_mm_castps_si128(out);  // what this iteration leaves at r1 - 16
+    const simde__m128 w = ::rex::ppc::VecSplatLane<0>(out);
+    const V above = simde_mm_and_si128(simde_mm_castps_si128(simde_mm_cmpgt_ps(out, w)), sign);
+    const V below = simde_mm_and_si128(
+        simde_mm_castps_si128(simde_mm_cmplt_ps(out, simde_mm_xor_ps(w, simde_mm_castsi128_ps(sign)))), bit30);
+    v13 = simde_mm_and_si128(v13, simde_mm_or_si128(above, below));
+    if (!katamari::AnyLane(v13)) {
+      r10 = 0x80u;
+      r3 = 0;
+      break;
+    }
+    if (--r9 == 0) break;
+  }
+  v0 = simde_mm_cmpeq_epi32(v13, v3);
+  // The registers: the last corner's dot products with the product's columns, and the rows.
+  const V c5 = Hi(Hi(m3, m1), Hi(m2, m0)), c4 = Hi(Lo(m3, m1), Lo(m2, m0));
+  corner = simde_mm_insert_epi32(corner, int32_t(0x3F800000), 0);
+  v5 = Dp(corner, c4);
+  v10 = Dp(corner, c5);
+  v11 = katamari::DpPair(corner, c4, c5);
+  v12 = simde_mm_shuffle_epi32(t, 0x0);
+  v6 = m3, v7 = m2, v8 = m1, v9 = m0;
+#else
   v6 = Dp(v9, v0);
   V v5 = Dp(v9, v12);
   V v2 = Dp(v9, v11);
@@ -2769,105 +3103,36 @@ template <class S>
     }
     if (--r9 == 0) break;
   }
+#endif
   // r1 - 16: the copy stores the corner, its w, and the transformed corner there in every iteration (and marks the
   // stack page's card): the last transformed corner is what stays.
-  if (!s.Note(r1 - 16, 16)) [[unlikely]] return true;
-  ::banjo::hot::Card(base, r1 - 16, 16);
-  StV(base, r1 - 16, t);
+  if constexpr (kFrame) {
+    if (!s.Note(r1 - 16, 16)) [[unlikely]] return true;
+    ::banjo::hot::Card(base, r1 - 16, 16);
+    StV(base, r1 - 16, t);
+  }
   ctx.r3.s64 = r3;
   ctx.r8 = r8;
   ctx.r9.s64 = r9;
   ctx.r10.u64 = r10;
   using katamari::PutV;
-  PutV(ctx.v0, v0);
-  PutV(ctx.v1, v1);
-  PutV(ctx.v2, v2);
-  PutV(ctx.v3, v3);
-  PutV(ctx.v4, c4);
-  PutV(ctx.v5, v5);
-  PutV(ctx.v6, v6);
-  PutV(ctx.v7, v7);
-  PutV(ctx.v8, v8);
-  PutV(ctx.v9, v9);
-  PutV(ctx.v10, v10);
-  PutV(ctx.v11, v11);
-  PutV(ctx.v12, v12);
-  PutV(ctx.v13, v13);
+  if constexpr (kV >> 0 & 1) PutV(ctx.v0, v0);
+  if constexpr (kV >> 1 & 1) PutV(ctx.v1, v1);
+  if constexpr (kV >> 2 & 1) PutV(ctx.v2, v2);
+  if constexpr (kV >> 3 & 1) PutV(ctx.v3, v3);
+  if constexpr (kV >> 4 & 1) PutV(ctx.v4, c4);
+  if constexpr (kV >> 5 & 1) PutV(ctx.v5, v5);
+  if constexpr (kV >> 6 & 1) PutV(ctx.v6, v6);
+  if constexpr (kV >> 7 & 1) PutV(ctx.v7, v7);
+  if constexpr (kV >> 8 & 1) PutV(ctx.v8, v8);
+  if constexpr (kV >> 9 & 1) PutV(ctx.v9, v9);
+  if constexpr (kV >> 10 & 1) PutV(ctx.v10, v10);
+  if constexpr (kV >> 11 & 1) PutV(ctx.v11, v11);
+  if constexpr (kV >> 12 & 1) PutV(ctx.v12, v12);
+  if constexpr (kV >> 13 & 1) PutV(ctx.v13, v13);
   return true;
 }
 
 }  // namespace n_82265C08
-
-// tekken6-nx (2026-11-24): sub_82533C00 - the main thread's gather of the skinned vertices (Tekken 6). r4 = destination
-// (48-byte elements, contiguous), r5 = where the average goes (one vector), r6 = first source element, r7 = count,
-// r8 = the source's stride, v1 = the scale. For each element i at r6 + i * r8: three vectors lvx128 from the element,
-// +16, +32 (each address & ~15) and stvx128 to the destination's element, +16, +32 (& ~15); v0 = +0, then
-// v0 = v0 + (the element's first vector) in element order (vaddfp, flush mode on); at the end v0 = v0 * v1 + v13 (v13 =
-// +0; vmaddfp as the generated code computes it: a multiply, then an add) stored to r5 & ~15.
-// The console profile (2026-11-21 PGO+LTO, Cemetery, main thread) put its loop at ~8 % of the main thread's samples, on
-// the source loads: the elements are the skinning workers' fresh output, 64 bytes apart, read once a frame. This copies
-// the same bytes in the same order with the source PREFETCHED kPrefetch elements ahead; each vector is copied as bytes
-// (the generated code's load swap and store swap cancel), the sum in the generated code's register layout with the same
-// operations. Declined: an element count or stride that makes a range wrap or cross the physical view, and source and
-// destination ranges that overlap (the original's order of loads and stores would then matter).
-// Leaves v0 as the original does (exact=v0 in hand.txt); the original's other registers (r3, r4, r6, r7, r9-r11, r31's
-// stack save, v2-v13, v28-v31) are its scratch.
-namespace n_82533C00 {
-
-constexpr uint32_t kPrefetch = 8;
-
-template <class S>
-[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
-  if (!On(kSkinGather)) [[unlikely]] return false;
-  const uint32_t dst = ctx.r4.u32, out = ctx.r5.u32 & ~15u, src = ctx.r6.u32, count = ctx.r7.u32,
-                 stride = ctx.r8.u32;
-  // The bytes each side touches: the aligned vectors of the first to the last element, +48 for the last one's three.
-  const uint64_t src_span = uint64_t(count ? count - 1u : 0u) * stride + 64u;
-  const uint64_t dst_span = uint64_t(count) * 48u + 16u;
-  if (count) {
-    if (src_span > 0x20000000u || dst_span > 0x20000000u) [[unlikely]] return false;
-    const uint32_t src_lo = src & ~15u, dst_lo = dst & ~15u;
-    if (!detail::Straight(src_lo, uint32_t(src_span)) || !detail::Straight(dst_lo, uint32_t(dst_span))) [[unlikely]]
-      return false;
-    if (uint64_t(src_lo) < uint64_t(dst_lo) + dst_span && uint64_t(dst_lo) < uint64_t(src_lo) + src_span) [[unlikely]]
-      return false;
-    if (uint64_t(out) < uint64_t(dst_lo) + dst_span && uint64_t(dst_lo) < uint64_t(out) + 16u) [[unlikely]]
-      return false;
-  }
-  if (!detail::Straight(out, 16)) [[unlikely]] return false;
-  s.Hand(kSkinGather, count);
-  ctx.fpscr.enableFlushMode();  // as the original's first vaddfp
-  simde__m128 sum = simde_mm_castsi128_ps(simde_mm_setzero_si128());
-  if (count) {
-    if (!s.Note(dst & ~15u, uint32_t(dst_span))) [[unlikely]] return true;
-    ::banjo::hot::Card(base, dst & ~15u, uint32_t(dst_span));
-    uint32_t e = src, d = dst;
-    for (uint32_t i = 0; i < count; ++i, e += stride, d += 48u) {
-      if (i + kPrefetch < count) {
-        const uint8_t* ahead = ::banjo::hot::Raw(base, (e + kPrefetch * stride) & ~15u);
-        __builtin_prefetch(ahead, 0, 0);
-        __builtin_prefetch(ahead + 47, 0, 0);
-      }
-      const uint8_t* p0 = ::banjo::hot::Raw(base, e & ~15u);
-      const uint8_t* p1 = ::banjo::hot::Raw(base, (e + 16u) & ~15u);
-      const uint8_t* p2 = ::banjo::hot::Raw(base, (e + 32u) & ~15u);
-      const detail::B16 a = detail::L16(p0), b = detail::L16(p1), c = detail::L16(p2);
-      detail::S16(::banjo::hot::Raw(base, d & ~15u), a);
-      detail::S16(::banjo::hot::Raw(base, (d + 16u) & ~15u), b);
-      detail::S16(::banjo::hot::Raw(base, (d + 32u) & ~15u), c);
-      sum = simde_mm_add_ps(sum, simde_mm_castsi128_ps(katamari::LoadV(a.b)));
-    }
-  }
-  const simde__m128 scale = simde_mm_load_ps(ctx.v1.f32);
-  const simde__m128 result =
-      simde_mm_add_ps(simde_mm_mul_ps(sum, scale), simde_mm_castsi128_ps(simde_mm_setzero_si128()));
-  if (!s.Note(out, 16)) [[unlikely]] return true;
-  ::banjo::hot::Card(base, out, 16);
-  katamari::StoreV(::banjo::hot::Raw(base, out), simde_mm_castps_si128(result));
-  katamari::PutV(ctx.v0, simde_mm_castps_si128(result));
-  return true;
-}
-
-}  // namespace n_82533C00
 
 }  // namespace banjo::hand

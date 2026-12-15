@@ -71,12 +71,11 @@ struct RuntimeConfig {
   std::function<std::unique_ptr<system::IAudioSystem>(runtime::FunctionDispatcher*)> audio_factory;
   std::function<std::unique_ptr<system::IInputSystem>(bool tool_mode)> input_factory;
   std::function<void(Runtime*, system::KernelState*)> kernel_init;
-  // Geometry reported by the synthetic raw-disk device used for cache/
-  // partition probes.  The Xenia-compatible default is 0x80 sectors per
-  // allocation unit (0x10000 bytes with 0x200-byte sectors); titles may
-  // override this when their bootstrap checks a different cache geometry.
-  uint32_t null_device_sectors_per_allocation_unit = 0x80;
   bool tool_mode = false;
+  // tekken6-nx: geometry reported by the synthetic raw-disk device used for cache/partition probes. The Xenia-compatible
+  // default is 0x80 sectors per allocation unit (0x10000 bytes with 0x200-byte sectors); a title whose bootstrap checks
+  // another cache geometry sets its own (Tekken 6: 0x40).
+  uint32_t null_device_sectors_per_allocation_unit = 0x80;
 };
 
 /// Helper macros for populating RuntimeConfig with concrete backends.
@@ -197,7 +196,7 @@ class Runtime {
   ui::Window* display_window_ = nullptr;
   ui::ImGuiDrawer* imgui_drawer_ = nullptr;
   bool tool_mode_ = false;
-  uint32_t null_device_sectors_per_allocation_unit_ = 0x80;
+  uint32_t null_device_sectors_per_allocation_unit_ = 0x80;  // tekken6-nx
   PPCCodegenFlags codegen_flags_{};
   bool setup_complete_ = false;
 

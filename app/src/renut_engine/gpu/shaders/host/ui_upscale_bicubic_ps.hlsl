@@ -1,5 +1,5 @@
 // banjo-nx (2026-10-21, internal resolution): ui_upscale_ps.hlsl's pass with bicubic Catmull-Rom (banjo_renut_upscale_filter
-// 1; bilinear is the default, a deliberate choice): sharper, five bilinear samples a pixel (render/ui_scale.cpp).
+// 1; bilinear is the default, the user's choice): sharper, five bilinear samples a pixel (render/ui_scale.cpp).
 //   scale        1 / the source's host size
 //   translate    the source's host size
 //   textureIndex the source (the composite's target at the internal resolution)

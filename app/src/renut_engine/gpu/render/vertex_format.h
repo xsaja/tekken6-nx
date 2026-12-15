@@ -66,6 +66,7 @@ u32 BoundDeclType(u32 type);
 // little-endian host format reads a word.
 enum class ElementConversion : u8 {
   Copy32,       // each word endian-swapped and stored little-endian
+  Copy32Finite, // vivapinata-nx: a single 32-bit float, as Copy32 with infinities and NaNs made the largest finite value
   ExpandFloat,  // decoded (and swizzled) to four 32-bit floats on the CPU
 };
 
@@ -91,6 +92,8 @@ struct HostVertexStream {
   // extent; BindStreams may bind the stream with the guest's own stride instead (one bulk swap).
   bool raw = false;
   u32 host_stride = 0;
+  u32 location_mask = 0;       // deadpool-nx: a bit for each element's location in this stream
+  u32 guest_vertex_bytes = 0;  // deadpool-nx: the largest guest_offset + element size of one vertex
   std::vector<HostVertexElement> elements;
 };
 
@@ -121,5 +124,6 @@ void ConvertVertices(const HostVertexElement *elements, u32 element_count, u32 h
                      u32 guest_stride, u32 vertex_count, u32 endian, u8 *host);
 
 const char *UsageSemantic(u8 usage);
+bool VertexInputLocation(u8 usage, u8 usage_index, u32 &location);  // deadpool-nx
 
 } // namespace renut::gpu

@@ -478,13 +478,15 @@ bool Start(UIThreadRunner run_on_ui_thread) {
     io.BackendRendererName = "renut";
     io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset | ImGuiBackendFlags_RendererHasTextures;
     ImGui::StyleColorsDark();
+    // renut-ultimate (port 66, 2026-11-10): one empty frame now, before the pumps start. A context sets its font in
+    // its first NewFrame; the app's dialogs, drawn by the SDK's ImGuiDrawer with this context, crashed in Begin
+    // (g.Font null) when the SDK menus' first UI-thread task ran before the first BuildFrame. No dialog draws here.
+    io.DisplaySize = ImVec2(1.0f, 1.0f);
+    io.DeltaTime = 1.0f / 60.0f;
+    ImGui::NewFrame();
+    ImGui::EndFrame();
   }
   g_last_build = std::chrono::steady_clock::now();
-  // One frame now, on this (the UI) thread, before either pump runs. The app's ImGuiDialogs (FPS, log, profiler,
-  // wizard, controls) are drawn by the SDK's ImGuiDrawer but call this executable's ImGui, whose current context is
-  // this one; the SDK pump (app_integration.cpp) could draw them before the first BuildFrame, and ImGui::Begin in a
-  // context that never had a NewFrame (no font yet) read a null pointer: the startup crash in 1 of 3 launches.
-  BuildOnUIThread();
 
   g_original_proc = reinterpret_cast<WNDPROC>(
       SetWindowLongPtrW(g_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(OverlayWindowProc)));

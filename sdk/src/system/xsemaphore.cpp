@@ -12,12 +12,12 @@
 #include <rex/logging.h>
 #include <rex/stream.h>
 #include <rex/sys_counters.h>
+#include <rex/system/wait_registry.h>
 #include <rex/system/xsemaphore.h>
-#include <rex/system/hang_snapshot.h>
 
 namespace rex::system {
 
-void NoteFrameChainObject(uint32_t handle);  // xobject.cpp (tekken_frame_chain_priority)
+void NoteFrameChainObject(uint32_t handle, bool semaphore_wait);  // xobject.cpp (tekken_frame_chain_priority)
 
 XSemaphore::XSemaphore(KernelState* kernel_state) : XObject(kernel_state, kObjectType) {}
 
@@ -30,6 +30,7 @@ bool XSemaphore::Initialize(int32_t initial_count, int32_t maximum_count) {
 
   maximum_count_ = maximum_count;
   semaphore_ = rex::thread::Semaphore::Create(initial_count, maximum_count);
+  if (semaphore_) fast_semaphore_ = semaphore_->fast_word();  // game-code batch 4, idea 256
   return !!semaphore_;
 }
 
@@ -39,17 +40,17 @@ bool XSemaphore::InitializeNative(void* native_ptr, X_DISPATCH_HEADER* header) {
   auto semaphore = reinterpret_cast<X_KSEMAPHORE*>(native_ptr);
   maximum_count_ = semaphore->limit;
   semaphore_ = rex::thread::Semaphore::Create(semaphore->header.signal_state, semaphore->limit);
+  if (semaphore_) fast_semaphore_ = semaphore_->fast_word();  // game-code batch 4, idea 256
   return !!semaphore_;
 }
 
 bool XSemaphore::ReleaseSemaphore(int32_t release_count, int32_t* out_previous_count) {
   REX_SYS_CENSUS(rex::syscount::kCensusSemRelease, 1);
-  NoteFrameChainObject(handle());  // tekken6-nx (2026-11-23): tekken_frame_chain_priority
+  NoteFrameChainObject(handle(), false);  // tekken6-nx (2026-11-23): tekken_frame_chain_priority (a releaser)
   int32_t previous_count = 0;
+  // blur-nx (2026-11-14, rex/system/wait_registry.h): the stall dumps' record of this release.
+  waitreg::NoteSignalOf(this, waitreg::kRelease);
   bool success = semaphore_->Release(release_count, &previous_count);
-  // tekken6-nx (2026-11-21, tekken_hang_snapshot): arg = count (8 bits) | previous count << 8 (0xFFFF: failed).
-  NoteSignalOp(hang::kOpRelease, (uint32_t(release_count) & 0xFF) |
-                                     (success ? (uint32_t(std::min(previous_count, 0xFFFE)) << 8) : 0xFFFF00u));
   if (out_previous_count) {
     *out_previous_count = previous_count;
   }

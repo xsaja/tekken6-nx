@@ -1,5 +1,5 @@
 // banjo-nx - native XAudio sample-rate converter: XAUDIO::SRC::LinearVector::ProcessBlock<short,1> (0x82666D60).
-// (2026-10-23, on request: hand-optimise the audio thread. The converter was 11 % of that thread in the
+// (2026-10-23, the user's request: hand-optimise the audio thread. The converter was 11 % of that thread in the
 // console's city profile, after the voice filter and the reverb.)
 //
 // THE GAME
@@ -328,7 +328,7 @@ void Verify(PPCContext& ctx, u8* base) {
 }  // namespace banjo_xaudio
 
 
-// banjo-nx (2026-10-27, on request: NetherSX2_nx's 4-core mode; sdk/src/core/threading_switch.h). XAudio's
+// banjo-nx (2026-10-27, the user's request: NetherSX2_nx's 4-core mode; sdk/src/core/threading_switch.h). XAudio's
 // engine mixes on its own threads: the supervisor (signalled by the render driver's callback each 256-sample frame)
 // and its peons, which take voices from a shared list (CEngine::ProcessVoiceList). With four cores granted
 // (banjo_system_core 1 or 2) each moves to the system core as it starts, at its guest priority (0x3B: below the

@@ -1,5 +1,5 @@
 # katamari-nx: waits until an emulator run is allowed (the request's rules: no Ryujinx running, free commit memory at
-# least -MinFree GB; 2026-10-30 16:12: 8 GB is enough for Katamari, a light game), then runs
+# least -MinFree GB; the user, 2026-10-30 16:12: 8 GB is enough for Katamari, a light game), then runs
 # tools/run_ryujinx.ps1 once with the same floor. Gives up after -WaitMinutes.
 #   powershell -File tools/gate_ryujinx.ps1 -Name emu4 -Toml out/emu_x.toml [-Seconds 400] [-MinFree 8]
 param([string]$Name, [string]$Toml, [int]$Seconds = 400, [double]$MinFree = 8, [int]$WaitMinutes = 90)

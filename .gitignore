@@ -1,75 +1,24 @@
-# Game data and disc images (copyrighted; supplied by the user)
-*.iso
-*.xex
-*.xexp
-*.bin
-*.BIN
-*.idx
-*.IDX
-*.stfs
-*.con
-*.pirs
-/game/
-/update/
-/dlc/
-assets/game/
-
-# Generated code and build output
-/generated/*
-!/generated/.gitkeep
-/build/
-/build-*/
-/out/
-/build-logs/
-*.nro
-*.elf
-*.nacp
-*.nso
-*.npdm
-*.exe
-*.dll
-*.pdb
-*.lib
-*.a
-*.o
-*.obj
-
-# Profiles, logs, captures
-/pgo/*.profdata
-*.profraw
-*.profdata
-/logs/
-*.log
-/captures/
-*.png.cap
-/profiles/
-
-# Console keys, firmware, emulator data
-*.keys
-prod.keys
-title.keys
-/firmware/
-/ryu-data/
-/keys/
-
-# Local, machine-specific configuration
-local.toml
-*.local.toml
-CMakeUserPresets.json
-CLAUDE.local.md
-.claude/
-.vs/
-.vscode/
-__pycache__/
-*.pyc
-
-# Skeleton layout (app/, out/): generated and game-derived files
+# Game-derived content: never commit
 assets/
 app/assets/
 app/generated/*
 !app/generated/rexglue.cmake
 app/out/
 out/
+*.xex
+*.iso
+logs/
+# Build/temp
+*.log
+__pycache__/
+
+# 2026-10-19 (the private GitHub upload): built and game-derived files outside out/ and app/out/
+# The NRO holds the recompiled game code; shader libraries, pipeline caches and lists, DKSH caches, shader microcode
+# dumps and the game file index are made from the game's data.
+*.nro
+*.nso
+*.nacp
+*.elf
 *.mesp
 *.mesp.idx
 *.dksh
@@ -77,20 +26,25 @@ out/
 *.rgba
 *.mp4
 *.zip
+dist/switch/banjo-nx/*.bin
+dist/switch/banjo-nx/cache/
+dist/switch/banjo-nx/newlogs*/
+dist/switch/banjo-nx/capturas/
 deko3d_shaders*.bin
-deko3d_glsl*.bin
 pipeline_list*.bin
 vfs_index*.bin
-*.gcda
-*.stream
+# Other ports' SDK and shader-tool copies this project started from (not built by it)
+sdk_nfsmw/
+shaders_nfsmw/
+# 2026-10-20: tools/difftest's working files (a translated game shader: dp.frag/dp.dksh/dp.bin) and shtool's build output
 tools/difftest/dp.*
-# License texts that match the binary patterns above
-!COPYING.LIB
-
-# Stray run logs in the repository root
-/logs_*.txt
-
-# The NRO icon: the game's cover artwork (Bandai Namco), for local builds only
-/tools/switch/icon/tekken6_icon.jpg
-/compilar_renut.bat
-/jugar_renut.bat
+tools/difftest/shtool/obj/
+tools/difftest/shtool/bin/
+# 2026-10-21: the PGO profile (.gcda files merged from an instrumented run; tools/pgo_merge.py, docs/pgo-lto.md)
+pgo/*
+*.stream
+# ...except the PGO profile of the released NRO (counts of which code ran, no game code or data)
+!pgo/*.gcda
+# 2026-11-11 (port 81): the in-place copies' form has a profile of its own (CMake BANJO_PGO_DIR_IN_PLACE), kept the same way
+pgo-inplace/*
+!pgo-inplace/*.gcda

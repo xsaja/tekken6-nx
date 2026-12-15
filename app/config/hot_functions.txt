@@ -1,1 +1,1 @@
-# tekken6-nx: empty until this game's console profile
+# tekken6-nx: the generated functions a PGO run entered (tools/hot_layout.py --make-list-pgo): empty until Tekken 6's own PGO run.

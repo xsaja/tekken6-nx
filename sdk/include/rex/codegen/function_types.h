@@ -247,7 +247,9 @@ struct JumpTable {
   uint32_t bctrAddress;           // Address of bctr instruction
   uint32_t tableAddress;          // Address of jump table data
   uint8_t indexRegister;          // Register holding switch index
-  uint32_t selectorMask = 0xFFFFFFFF;  // Mask applied to the index before dispatch (tables indexed by a bit field)
+  // tekken6-nx: the mask applied to the index before dispatch (a table indexed by a bit field; [[switch_tables]]
+  // selector_mask). 0xFFFFFFFF: no mask.
+  uint32_t selectorMask = 0xFFFFFFFF;
   std::vector<uint32_t> targets;  // Resolved case targets (internal labels)
 };
 

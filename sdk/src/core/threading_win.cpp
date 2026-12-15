@@ -93,9 +93,6 @@ void SyncMemory() {
   MemoryBarrier();
 }
 
-// tekken6-nx (2026-11-20): the stall report is Switch / POSIX only (threading_posix.cpp).
-void SetWaitNote(const char*, uint32_t, char, uint32_t, char, uint32_t) {}
-
 void Sleep(std::chrono::microseconds duration) {
   if (duration.count() < 100) {
     MaybeYield();
@@ -487,3 +484,7 @@ void Thread::Exit(int exit_code) {
 }
 
 }  // namespace rex::thread
+
+// blur-nx (2026-11-13, #34 of Blur's docs/cpu-near-exact-50-1113.md): the title's progress report; only the Switch's yield
+// backoff (threading_posix.cpp) sleeps on it, so here it does nothing.
+extern "C" void RexProgressBump() {}

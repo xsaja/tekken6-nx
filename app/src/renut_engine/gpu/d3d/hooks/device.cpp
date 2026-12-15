@@ -14,9 +14,11 @@
  * (BlockOnFence_hook), and Swap waits when the game gets a frame too far ahead.
  */
 #include <rex/frame_latency.h>  // banjo-nx (2026-10-19)
-#include <rex/frame_chain.h>  // tekken6-nx (2026-11-20, tekken_frame_chain)
+#include "renut_engine/gpu/stage_census.h"  // blur-nx (2026-11-17, the Renut audit's census)
+#include "renut_engine/gpu/host_batch.h"  // blur-nx (2026-11-18, the Renut host batch)
 #include "renut_engine/display_sync.h"
 #include "renut_engine/gpu/render/pipeline.h"  // banjo-nx (2026-10-20): SyncPipelineListLocked
+#include "renut_engine/gpu/render/draw.h"  // port 601: kDeviceOwnDeclarationBegin
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -27,14 +29,19 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <rex/hook.h>
+#include <rex/system/thread_state.h>  // sasrt-nx (2026-12-03): sasrt_diag_fence_callers
 
 #include "renut_engine/gpu/banjo_renut_tuning.h"  // banjo-nx: CountFenceQuery
 #include "renut_engine/gpu/banjo_renut_checks.h"  // banjo-nx (package 27c): QueueKickFlush
 #include "renut_engine/gpu/banjo_renut_select.h"
+#if defined(__SWITCH__)
+#include "renut_engine/gpu/banjo_renut_deko3d.h"  // S4ep2-XBLA-nx: PrepareListedVariants (Switch builds only)
+#endif
 #include <rex/kernel/xboxkrnl/video.h>
 #include <rex/ppc.h>
 #include <rex/system/xvideo.h>
@@ -65,6 +72,24 @@
 // banjo-nx (2026-10-20, from sa2-nx): the SDK's Switch core layout (sdk/src/system/xthread.cpp).
 extern "C" uint32_t RexSetGuestThreadCoreLayout(int main_core, uint32_t others_mask, int others_preferred);
 void renutFrameLimit();  // katamari_keys.cpp: the player's frame_cap
+void renutSetPresentationInterval(uint32_t interval);  // katamari_keys.cpp (pgr3-nx): frame_cap "Game"
+extern std::atomic<uint64_t> g_banjo_game_frames;  // katamari_keys.cpp: game frames swapped (D3DDevice_Swap_hook)
+
+// Port 169 (from fnxf_xiii): see D3DDevice_Swap_hook. Accuracy, so off by default.
+REXCVAR_DEFINE_BOOL(banjo_renut_scaler_crop, false, "Banjo/Enhancements",
+                    "The scaler's source rect (Swap's D3DVIDEO_SCALER_PARAMETERS, or the device's own copy) picks the "
+                    "part of the front buffer scanned out: a game that renders below 720p into a corner of it was shown "
+                    "whole. The device's copy is at its XDK's offset (0x3584 here, the base's SetScalerParameters). "
+                    "false: the whole front buffer, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// Port 161 (from fnxf_xiii, its note of 2026-11-05): see D3DDevice_Swap_hook's present closure.
+REXCVAR_DEFINE_BOOL(banjo_renut_bookkeeping_after_present, true, "Banjo/Enhancements",
+                    "The render thread's frame bookkeeping (texture and stream-cache frames, the resolution latch, the "
+                    "memory report, the idle pipelines and spare buffers) after the frame's present, while the GPU "
+                    "draws it (fnxf_xiii: 15-37 ms spikes in it held the submit back and the frame missed its refresh). "
+                    "false: before the present, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // banjo-nx (2026-10-20, from sa2-nx's sa2_renut_core_layout): see D3DDevice_Swap_hook.
 REXCVAR_DEFINE_BOOL(banjo_renut_core_layout, false, "Banjo/Enhancements",
@@ -76,26 +101,53 @@ REXCVAR_DEFINE_BOOL(banjo_renut_core_layout, false, "Banjo/Enhancements",
                     "Ryujinx it hung the first Swap in 4 of 12 runs (RexSetGuestThreadCoreLayout re-masking running threads "
                     "under the object table's lock); configs/banjo_renut_core_layout_on.toml to try it on the console")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// tekken6-nx (2026-12-13, Z10): the other guest threads' cores in that
+// layout. 6 (cores 1-2, as banjo-nx's) keeps them off the main thread's core 0; 7 lets them use core 0 too when the
+// main thread waits (it preempts them there: 0x3A over their 0x3B), so only the main thread is pinned.
+REXCVAR_DEFINE_INT32(tekken_core_layout_others_mask, 6, "Tekken6/Threads",
+                     "banjo_renut_core_layout: the other guest threads' core mask (6 = cores 1-2, 7 = cores 0-2)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 using namespace renut::gpu;
 
 // Kernel exports the device code uses.
 // katamari-nx: Beautiful Katamari's GetCurrentThreadId is sub_824C1C10 (`lwz r11,256(r13); lwz r3,332(r11); blr`,
 // N&B's rex_GetCurrentThreadId 0x8220F1E0 byte for byte).
-REX_IMPORT(__imp__sub_826B5528, GuestGetCurrentThreadId, u32());  // tekken6-nx: Tekken's GetCurrentThreadId (KPCR+256 -> +332)
+REX_IMPORT(__imp__sub_826B5528, GuestGetCurrentThreadId, u32());  // tekken6-nx: Tekken's GetCurrentThreadId (Katamari sub_824C1C10)
 REX_IMPORT(__imp__RtlInitializeCriticalSection, RtlInitializeCriticalSection, void(u32));
 REX_IMPORT(__imp__KeQueryPerformanceFrequency, KeQueryPerformanceFrequency, u32());
 REX_IMPORT(__imp__KeGetCurrentProcessType, KeGetCurrentProcessType, u32());
 REX_IMPORT(__imp__VdGetCurrentDisplayGamma, VdGetCurrentDisplayGamma, void(u32, u32));
 
+// Port 441 (2026-11-30; Theft4-NX's R3: GTA IV ran its console runs with a 1 MiB sink, its guest physical memory short).
+REXCVAR_DEFINE_INT32(renut_ring_sink_mb, 4, "Renut",
+                     "The guest ring sink's size in MiB (where the game's inline packet writers write): 1 to 16. A port "
+                     "short of guest physical memory can take 1, as Theft4-NX did. 4: as before")
+    .range(1, 16)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace {
+
+bool g_gamma_piecewise = false;  // halo3-nx (2026-11-03): which form the device's gamma ramp is in (Video::NoteGameGamma)
 
 // Scratch space packets go to: the inline writers in N&B's own code (D3D's
 // header helpers), which reserve against m_pRingGuarantee. Large enough for
 // the biggest single reservation; the guarantee margin is what inline writers
 // assume is free without calling KickOff.
-constexpr u32 kRingSinkSize = 4u << 20;
+// Port 441 (renut_ring_sink_mb): the sink's size, read once (4 MiB by default, as before).
+// Port 455 (2026-11-30): latched in a plain word (0: not read yet), not a guarded static: RewindRing reads it at every
+// KickOff, Swap and command buffer on the game's thread.
+std::atomic<u32> g_ring_sink_size{0};
+u32 RingSinkSize() {
+  u32 size = g_ring_sink_size.load(std::memory_order_relaxed);
+  if (!size) [[unlikely]] {
+    size = u32(std::clamp(int(REXCVAR_GET(renut_ring_sink_mb)), 1, 16)) << 20;
+    g_ring_sink_size.store(size, std::memory_order_relaxed);
+  }
+  return size;
+}
 constexpr u32 kRingSinkGuaranteeMargin = 256u << 10;
+static_assert(kRingSinkGuaranteeMargin < (1u << 20), "port 441: the margin fits the smallest sink");
 // Scratch handed out for inline data (RingBufferDeviceAllocate), reused in a
 // circle: nothing reads it either.
 constexpr u32 kRingDataSize = 1u << 20;
@@ -131,7 +183,21 @@ constexpr u32 kDeviceOffsetCriticalSection1 = 14972;  // katamari-nx: 14972->149
 constexpr u32 kDeviceOffsetPerfFrequency = 21588;  // katamari-nx: 21588->21560 (tekken6-nx: N&B layout, 21560->21588)
 constexpr u32 kDeviceOffsetTitleMinusOne = 23380;  // katamari-nx: 23380->21672 (tekken6-nx: N&B layout, 21672->23380)
 // Import slot holding the address of the kernel's VdGlobalDevice variable.
-constexpr u32 kVdGlobalDeviceImportSlot = 0x820007BC;  // katamari-nx: 0x820007F8->0x82000750 (tekken6-nx: VdGlobalDevice record (0x820007C0 when the process type is 2))
+constexpr u32 kVdGlobalDeviceImportSlot = 0x820007BC;  // katamari-nx: 0x820007F8->0x82000750 (tekken6-nx: VdGlobalDevice record, 0x820007C0 when the process type is 2)
+// The device's gamma (+0x3A84 here: red, green, blue, 256 words each) for the display to pick up (StoreGamma; the
+// Swap hook hands it to Video::NoteGameGamma). dmc_devil-nx (527367bb): named once for both (its remap changed the
+// two by hand; this was defined after the Swap hook, which used the literal).
+constexpr u32 kDeviceOffsetGammaRamp = 0x3A9C;  // katamari-nx: 0x3A9C->0x3A84 (tekken6-nx: N&B layout, 0x3A84->0x3A9C)
+// SetScalerParameters' copy of the scaler parameters (14 words; the Swap's crop reads its source rect from it when
+// the game passes none), and the word StoreGamma ORs 2 into when the ramp changes (InitializePresentationParameters
+// sets it to ~0). dmc_devil-nx (527367bb): each named once (its remap changed the Swap's and StoreGamma's by hand).
+constexpr u32 kDeviceOffsetScalerParameters = 0x359C;  // katamari-nx: 0x359C->0x3584 (tekken6-nx: N&B layout, 0x3584->0x359C)
+constexpr u32 kDeviceOffsetGammaUpdateFlags = 0x4144;  // katamari-nx: 0x4144->0x412C (tekken6-nx: N&B layout, 0x412C->0x4144)
+// dmc_devil-nx: the private fields d3d_native.h names too, checked to be one place (equality, not values).
+static_assert(kDeviceOffsetFlags == native::off::Flags);
+static_assert(kDeviceOffsetFlags2 == native::off::Flags1);
+static_assert(kDeviceOffsetFenceCompletion == native::off::FenceCompletion);
+static_assert(kDeviceOffsetSideBuffer == native::off::SideBuffer);
 
 constexpr u32 kE_OUTOFMEMORY = 0x8007000Eu;
 
@@ -217,8 +283,10 @@ void InitializeApiState(native::Device d) {
   const u32 present_interval = d.W(0x351C);  // katamari-nx: 0x351C->0x3504 (tekken6-nx: N&B layout, 0x3504->0x351C)
   const u32 behavior_flags2 = d.W(0x5DAC);  // katamari-nx: 0x5DAC->0x56F8 (tekken6-nx: N&B layout, 0x56F8->0x5DAC)
   native::InitializeStateTables(d);
-  d.SetW(0x2FA8, 5);  // katamari-nx: 0x2FA8->0x2F98 (tekken6-nx: N&B layout, 0x2F98->0x2FA8)
-  d.SetW(0x2FAC, 1);  // katamari-nx: 0x2FAC->0x2F9C (tekken6-nx: N&B layout, 0x2F9C->0x2FAC)
+  // Port 601 (kanelynch-nx's handoff): the device's own declaration at render/draw.h's kDeviceOwnDeclarationBegin, one
+  // constant for the field map, the declaration records and this (a port that moves the layout moves all three).
+  d.SetW(kDeviceOwnDeclarationBegin, 5);  // katamari-nx: 0x2FA8->0x2F98
+  d.SetW(kDeviceOwnDeclarationBegin + 4, 1);  // katamari-nx: 0x2FAC->0x2F9C (port 601: the declaration's second word)
   native::SetScreenExtentQueryMode(d, 2);  // D3DSEQM_PRECLIP
   d.SetW(0x3098, 2);  // katamari-nx: 0x3098->0x3088 (tekken6-nx: N&B layout, 0x3088->0x3098)
   d.SetW(0x2FE0, 0x2A23B9);  // katamari-nx: 0x2FE0->0x2FD0 (tekken6-nx: N&B layout, 0x2FD0->0x2FE0)
@@ -235,7 +303,7 @@ void InitializeApiState(native::Device d) {
   d.SetW(0x2FC4, 0);  // katamari-nx: 0x2FC4->0x2FB4 (tekken6-nx: N&B layout, 0x2FB4->0x2FC4)
   d.SetW(0x2FD8, 0);  // katamari-nx: 0x2FD8->0x2FC8 (tekken6-nx: N&B layout, 0x2FC8->0x2FD8)
   // The default vertex declaration is the device's own, at +0x2FA8.
-  d.SetW(d3d::kDeviceOffsetVertexDeclaration, d.va + 0x2FA8);  // katamari-nx: 0x2FA8->0x2F98 (tekken6-nx: N&B layout, 0x2F98->0x2FA8)
+  d.SetW(d3d::kDeviceOffsetVertexDeclaration, d.va + kDeviceOwnDeclarationBegin);  // katamari-nx: 0x2FA8->0x2F98
   d.Dirty(2, 0x80000);
   d.SetW(0x351C, present_interval);  // katamari-nx: 0x351C->0x3504 (tekken6-nx: N&B layout, 0x3504->0x351C)
   const u32 flags2 = d.W(0x5DAC);  // katamari-nx: 0x5DAC->0x56F8 (tekken6-nx: N&B layout, 0x56F8->0x5DAC)
@@ -259,7 +327,7 @@ void SetScalerParameters(native::Device d, const be_u32 *scaler) {
     copy[i] = scaler[i];
   copy[6] = copy[10] = scaler[6] ? 3 : 0;
   for (u32 i = 0; i < 14; ++i)
-    d.SetW(0x359C + i * 4, copy[i]);  // katamari-nx: 0x359C->0x3584 (tekken6-nx: N&B layout, 0x3584->0x359C)
+    d.SetW(kDeviceOffsetScalerParameters + i * 4, copy[i]);  // katamari-nx: 0x359C->0x3584
   d.SetB(native::off::Flags2, d.B(native::off::Flags2) | 0x10);
 }
 
@@ -343,7 +411,7 @@ bool InitializePresentationParameters(native::Device d, u32 parameters_va) {
     }
     SetGammaRamp(d, ramp);
   }
-  d.SetW(0x4144, ~0u);  // katamari-nx: 0x4144->0x412C (tekken6-nx: N&B layout, 0x412C->0x4144)
+  d.SetW(kDeviceOffsetGammaUpdateFlags, ~0u);  // katamari-nx: 0x4144->0x412C
   return true;
 }
 
@@ -367,17 +435,16 @@ bool InitializeTitleDevice(native::Device d, u32 present_parameters) {
   for (u32 i = 0; i < 41; ++i)
     d.SetW(kDeviceOffsetTitleMinusOne + i * 4, 0xFFFFFFFFu);
 
+  // pgr3-nx (2026-12-01): the game's PresentationInterval (D3DPRESENT_PARAMETERS +52; PGR3 sub_821B53A8 stores 2 there)
+  // for frame_cap "Game" (katamari_keys.cpp): Renut presents at the display's pace whatever the game asks.
+  if (present_parameters)
+    renutSetPresentationInterval(LoadGuestU32(present_parameters + 52));
   return !present_parameters || InitializePresentationParameters(d, present_parameters);
 }
 
 // D3D's CDevice teardown (0x82642568) for our devices: they carry the
 // no-hardware flag, which skips everything but unbinding. The side buffer is
 // part of our device block, and N&B never gives a device a query block.
-void UninitializeDevice(native::Device d) {
-  if (d.W(native::off::Ring))
-    native::UnsetAll(d);
-}
-
 // tekken6-nx (2026-11-05): the vertical blank. The original D3D registers its interrupt handler
 // (VdSetGraphicsInterruptCallback, sub_824D3AE0) in the device init this hook replaces; on each vblank
 // it counts it (+0x40A4) and calls the title's D3DDevice_SetVerticalBlankCallback callback (+0x40A0)
@@ -434,6 +501,11 @@ void StartVBlankThread(u32 device_va) {
   thread->Create();
 }
 
+void UninitializeDevice(native::Device d) {
+  if (d.W(native::off::Ring))
+    native::UnsetAll(d);
+}
+
 // HRESULT Direct3D_CreateDevice(UINT Adapter, D3DDEVTYPE DeviceType, void *pUnused,
 //     DWORD BehaviorFlags, D3DPRESENT_PARAMETERS *pPresentParameters,
 //     IDirect3DDevice9 **ppReturnedDeviceInterface)   [0x82634990]
@@ -442,6 +514,11 @@ void StartVBlankThread(u32 device_va) {
 u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
                                u32 behavior_flags, u32 present_parameters,
                                mapped_u32 out_device) {
+#if defined(__SWITCH__)
+  // S4ep2-XBLA-nx (s4ep2_prepare_shaders_list, banjo_renut_deko3d.h): the listed shader variants made ready before the game
+  // draws, on its thread (once; nothing with the key empty). banjo_renut_deko3d.cpp is in the Switch build only.
+  banjo::renut_gpu::deko3d::PrepareListedVariants();
+#endif
   if (out_device)
     *out_device = 0u;
 
@@ -468,7 +545,7 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
   const u32 side_buffer_va = block_va ? device_va + d3d::kDeviceAllocSize : 0;
   const u32 fence_va = block_va ? device_va + kFenceOffset : 0;
   if (!g_ring_sink)
-    g_ring_sink = records::AllocPhysicalBlock(kRingSinkSize);
+    g_ring_sink = records::AllocPhysicalBlock(RingSinkSize());
   if (!g_ring_data)
     g_ring_data = records::AllocPhysicalBlock(kRingDataSize);
   if (!device_va || !g_ring_sink || !g_ring_data) {
@@ -476,7 +553,7 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
     return kE_OUTOFMEMORY;
   }
   std::memset(GuestPtr<u8>(device_va), 0, kBlockSize);
-  std::memset(GuestPtr<u8>(g_ring_sink), 0, kRingSinkSize);
+  std::memset(GuestPtr<u8>(g_ring_sink), 0, RingSinkSize());
 
   const native::Device d = native::DeviceAt(device_va);
   auto *device = GuestPtr<d3d::Device>(device_va);
@@ -495,8 +572,9 @@ u32 Direct3D_CreateDevice_hook(u32 /*adapter*/, u32 device_type, u32 /*unused*/,
     if (!(behavior_flags & 0x100) && !(behavior_flags & 0x3F000000))
       behavior_flags |= 0xC000000;
     WriteU32(bytes, d3d::kDeviceOffsetBehaviorFlags, behavior_flags);
-    WriteU32(bytes, 21560, 0xFFFFFFFFu);  // katamari-nx: 21560->21532 (tekken6-nx: N&B layout, 21532->21560)
-    WriteU32(bytes, 21564, 0xFFFFFFFFu);  // katamari-nx: 21564->21536 (tekken6-nx: N&B layout, 21536->21564)
+    // dmc_devil-nx (527367bb): kDeviceOffsetsMinusOne's first two (21532, 21536), not copies of them.
+    WriteU32(bytes, kDeviceOffsetsMinusOne[0], 0xFFFFFFFFu);  // katamari-nx: 21560->21532
+    WriteU32(bytes, kDeviceOffsetsMinusOne[1], 0xFFFFFFFFu);  // katamari-nx: 21564->21536
   } else {
     for (u32 offset : kDeviceOffsetsMinusOne)
       WriteU32(bytes, offset, 0xFFFFFFFFu);
@@ -652,6 +730,78 @@ u32 D3DDevice_SetRingBufferParameters_hook(u32 /*device*/, u32 /*parameters*/) {
   return 0;  // S_OK
 }
 
+// sasrt-nx (2026-12-03, Carrier Zone: the game thread waited on fences 160-800 ms a second, ~1 a frame; Ocean View and
+// Snaking Skies ~7 a second): sasrt_diag_fence_callers groups the waits that waited by the blocker type and the guest's
+// return address with the two callers above it (the stack's back chain), and every 10 s logs the costliest.
+// Port 563 (fnv-nx, CypherNoodle/FNV-NX at e9e53ce): BlockOnFence_hook's wait counts progress from before its check.
+REXCVAR_DEFINE_BOOL(renut_fence_wait_snapshot, true, "Renut",
+                    "Port 563 (fnv-nx): a fence wait (BlockOnFence) counts the render thread's progress from before it "
+                    "checks the fence, so a fence completed between the check and the wait ends the wait at once "
+                    "instead of after its 2 ms. false: counted as the wait starts (as before)");
+REXCVAR_DEFINE_BOOL(sasrt_diag_fence_callers, false, "SASRT/Diagnostics",
+                    "Every 10 s: the fence waits (CDevice::BlockOnFence) that waited, by blocker type and guest caller "
+                    "(return address and two callers above), with their count, time and how many fences were queued "
+                    "after the waited one")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+struct FenceCallerStat {
+  uint64_t n = 0;
+  double ms = 0.0, worst = 0.0;
+  int64_t behind = 0;
+};
+std::mutex g_fence_callers_mutex;
+std::unordered_map<uint64_t, FenceCallerStat> g_fence_callers;  // key: type << 56 | lr1 hash ^ lr
+std::unordered_map<uint64_t, std::array<u32, 4>> g_fence_caller_names;
+std::chrono::steady_clock::time_point g_fence_callers_next{};
+void NoteFenceCaller(u32 type, u32 fence, double ms) {
+  static const bool on = REXCVAR_GET(sasrt_diag_fence_callers);
+  if (!on)
+    return;
+  u32 lr = 0, c1 = 0, c2 = 0;
+  if (auto *ts = rex::runtime::ThreadState::Get()) {
+    const PPCContext &c = *ts->context();
+    lr = u32(c.lr);
+    u32 sp = c.r1.u32;
+    for (int i = 0; i < 2 && sp; ++i) {
+      const auto *back = GuestPtr<const be_u32>(sp);
+      if (!back)
+        break;
+      const u32 b = *back;
+      // Port 517: the back chain only upwards and within 1 MB (one thread's stack): a garbage link is not followed into
+      // memory that may not be mapped.
+      if (!b || b <= sp || b - sp > (1u << 20))
+        break;
+      const auto *saved = GuestPtr<const be_u32>(b - 8);
+      (i == 0 ? c1 : c2) = saved ? u32(*saved) : 0;
+      sp = b;
+    }
+  }
+  const uint64_t key = (uint64_t(type & 0xFF) << 56) ^ (uint64_t(lr) << 24) ^ (uint64_t(c1) * 0x9E3779B1u) ^ c2;
+  const int64_t behind = int64_t(int32_t(g_queued_fence.load(std::memory_order_relaxed) - fence));
+  std::lock_guard lock(g_fence_callers_mutex);
+  FenceCallerStat &s = g_fence_callers[key];
+  ++s.n;
+  s.ms += ms;
+  s.worst = std::max(s.worst, ms);
+  s.behind = std::max<int64_t>(s.behind, behind);
+  g_fence_caller_names[key] = {type, lr, c1, c2};
+  const auto now = std::chrono::steady_clock::now();
+  if (now < g_fence_callers_next)
+    return;
+  g_fence_callers_next = now + std::chrono::seconds(10);
+  std::vector<std::pair<uint64_t, FenceCallerStat>> v(g_fence_callers.begin(), g_fence_callers.end());
+  std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.ms > b.second.ms; });
+  std::string out;
+  for (size_t i = 0; i < v.size() && i < 8; ++i) {
+    const auto &nm = g_fence_caller_names[v[i].first];
+    out += fmt::format("{}type {} lr {:08X} < {:08X} < {:08X}: {} waits {:.1f} ms (worst {:.1f}), up to {} fences behind",
+                       i ? "; " : "", nm[0], nm[1], nm[2], nm[3], v[i].second.n, v[i].second.ms, v[i].second.worst,
+                       v[i].second.behind);
+  }
+  RGPU_INFO("[sasrt] fence waits by caller, 10 s (sasrt_diag_fence_callers): {}", out.empty() ? "none" : out);
+  g_fence_callers.clear();
+  g_fence_caller_names.clear();
+}
+
 // void CDevice::BlockOnFence(DWORD Fence, CBlocker::Type, BOOL NoKick)
 // [0x8225D370]: every fence wait (D3DDevice_BlockOnFence, resource locks and
 // destruction, InvalidateConstants). As the original: kick the fence if no
@@ -659,7 +809,7 @@ u32 D3DDevice_SetRingBufferParameters_hook(u32 /*device*/, u32 /*parameters*/) {
 // complete it (KickFence).
 // The original polls through CBlocker::Check, which after 5 s without
 // progress dumps the GPU's registers and traps.
-u32 BlockOnFence_hook(u32 device_va, u32 fence, u32 /*type*/, u32 /*no_kick*/) {
+u32 BlockOnFence_hook(u32 device_va, u32 fence, u32 type, u32 /*no_kick*/) {
   banjo::renut_gpu::CountFenceQuery();  // banjo-nx (package 27c): the stream checks' design
   auto *bytes = GuestPtr<u8>(device_va);
   if (!bytes || !FencePending(bytes, fence))
@@ -678,15 +828,29 @@ u32 BlockOnFence_hook(u32 device_va, u32 fence, u32 /*type*/, u32 /*no_kick*/) {
   // The fence may wait for callbacks, which this thread runs as the render
   // thread reaches them.
   const auto waiting = std::chrono::steady_clock::now();
+  const bool hb_census = ::renut::gpu::host_batch::CensusOn();  // blur-nx (2026-11-18, the census's #8)
+  const uint64_t hb_t0 = hb_census ? ::renut::gpu::host_batch::Ticks() : 0;
+  static const bool snapshot = REXCVAR_GET(renut_fence_wait_snapshot);  // port 563 (fnv-nx)
   for (;;) {
+    // Port 563: the count before the check, so a completion between the check and the wait is seen.
+    const uint64_t progress = snapshot ? render_thread::FenceProgress() : 0;
     RunReadyCallbacks();
     if (!FencePending(bytes, fence))
       break;
-    if (!render_thread::WaitForFenceProgress(std::chrono::milliseconds(2)))
+    const bool running = snapshot ? render_thread::WaitForFenceProgress(progress, std::chrono::milliseconds(2))
+                                  : render_thread::WaitForFenceProgress(std::chrono::milliseconds(2));
+    if (!running)
       break;  // no render thread: nothing would complete it
   }
-  renut::frame_stats::OnGameThreadWait(
-      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waiting).count());
+  if (hb_census) {
+    ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kFenceWaits);
+    ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kFenceWaitTicks, ::renut::gpu::host_batch::Ticks() - hb_t0);
+    if (!covered)
+      ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kFenceWaitsKicked);
+  }
+  const double waited_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waiting).count();
+  renut::frame_stats::OnGameThreadWait(waited_ms);
+  NoteFenceCaller(type, fence, waited_ms);  // sasrt-nx (2026-12-03, sasrt_diag_fence_callers)
   return 0;
 }
 
@@ -778,6 +942,7 @@ u32 D3DDevice_BeginCommandBuffer_hook(u32 device_va, u32 command_buffer, u32 fla
   auto bw = [buffer](u32 offset) -> be_u32 & { return buffer[offset / 4]; };
   bw(kBufferFlags) = native::Insert(bw(kBufferFlags), 2, 0, 4);
   if (const u32 fence = bw(kBufferFence)) {
+    ::renut::gpu::census::Scope fence_scope(::renut::gpu::census::kBeginCbFence);  // blur-nx (2026-11-17, audit #22)
     native::BlockOnFence(native::GlobalDevice(), fence);
     bw(kBufferFence) = 0u;
   }
@@ -876,6 +1041,14 @@ u32 D3DDevice_BeginCommandBuffer_hook(u32 device_va, u32 command_buffer, u32 fla
   d.TouchRange(native::off::TextureFetch, 0x300);  // banjo-nx (2026-10-26, banjo_renut_tags)
   for (u32 i = 0; i < 5; ++i)
     d.SetPending(i, ~u64(own[i]));
+  static uint32_t begin_logged = 0;  // halo3-nx (2026-11-03): what this game's recordings inherit
+  if (begin_logged < 8) {
+    ++begin_logged;
+    RGPU_INFO("BeginCommandBuffer {:08X} on device {:08X} (global {:08X}): flags {:X}, inherit tags {:016X} {:016X} {:016X} "
+              "{:016X} {:016X}, RT0 {:08X}, depth {:08X}",
+              command_buffer, device_va, native::GlobalDevice(), flags, u64(own[0]), u64(own[1]), u64(own[2]), u64(own[3]),
+              u64(own[4]), d.W(d3d::kDeviceOffsetRenderTargets), d.W(d3d::kDeviceOffsetDepthStencil));
+  }
 
   BeginRecording(device_va, command_buffer);
   return 0;
@@ -940,12 +1113,7 @@ void D3DDevice_RunCommandBuffer_hook(u32 device_va, u32 command_buffer,
 // The frame goes to the render thread, which presents it; the game thread
 // goes on with the next one, waiting only when it is more than
 // render_thread::kMaxFramesAhead ahead.
-void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 /*parameters*/) {
-  // tekken6-nx (2026-11-20, tekken_frame_chain): one frame per Swap of the guest main thread; the hook's time.
-  struct FrameChainSwap {
-    FrameChainSwap() { rex::frame_chain::SwapBegin(); }
-    ~FrameChainSwap() { rex::frame_chain::SwapEnd(); }
-  } frame_chain_swap;
+void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
   // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_core_layout, the Switch): once, the guest main thread alone on core 0,
   // the other guest threads on cores 1-2 (preferring 2: the render thread is pinned to core 1 at a higher priority).
   // Before, every guest thread could run on any core, time-sliced at their priority (0x3B).
@@ -954,13 +1122,21 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 /*parameters*/) {
     core_layout_done = true;
 #if REX_PLATFORM_SWITCH
     if (REXCVAR_GET(banjo_renut_core_layout)) {
-      const uint32_t moved = RexSetGuestThreadCoreLayout(0, 0x6, 2);
-      RGPU_INFO("[renut] banjo_renut_core_layout: the guest main thread on core 0, the other guest threads on cores "
-                "1-2 ({} threads set)", moved);
+      uint32_t others = uint32_t(REXCVAR_GET(tekken_core_layout_others_mask)) & 0x7u;  // tekken6-nx (Z10)
+      if (others == 0 || others == 1) others = 0x6;
+      const int others_pref = (others & 0x4) ? 2 : 1;
+      const uint32_t moved = RexSetGuestThreadCoreLayout(0, others, others_pref);
+      RGPU_INFO("[renut] banjo_renut_core_layout: the guest main thread on core 0, the other guest threads on mask {:#x} "
+                "preferring core {} ({} threads set)", others, others_pref, moved);
     }
 #endif
   }
   renut::frame_stats::OnGameFrame();
+  native::HeaderSeqFrame();  // pgr4-nx (2026-12-10, A/B 598): the setters' header sequence, a frame on
+  // blur-nx (2026-11-17): the game frames the captures' video waits on (banjo_video_s) and the D3D census reads, counted
+  // here rather than in the Present hook (hooks/draw.cpp, which ends in this hook through native::Swap): Blur swaps
+  // without Present, so the count stayed 0 and the video never got its first frame (no file in any Ryujinx run).
+  g_banjo_game_frames.fetch_add(1, std::memory_order_relaxed);
   rex::latency::NoteGuestSwap();  // banjo-nx (2026-10-19, input latency): the probe
   const uint64_t swap_ordinal = rex::latency::SwapCount();
   FlushDeferredVertices(device_va);
@@ -986,26 +1162,64 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 /*parameters*/) {
     banjo::renut_gpu::checks::QueueKickFlush();
     KickFence(device);
     // banjo-nx (2026-10-20, banjo_renut_game_gamma): the device's gamma ramp (StoreGamma's +0x3A9C) for the present.
-    Video::NoteGameGamma(device + 0x3A9C);  // katamari-nx: 0x3A9C->0x3A84 (tekken6-nx: N&B layout, 0x3A84->0x3A9C)
+    Video::NoteGameGamma(device + kDeviceOffsetGammaRamp, g_gamma_piecewise);  // katamari-nx: 0x3A9C->0x3A84; halo3-nx: the form
   }
 
-  render_thread::QueueFrame([front_buffer, swap_ordinal] {
+  // Port 161 (from fnxf_xiii, its note of 2026-11-05; banjo_renut_bookkeeping_after_present): the frame's bookkeeping
+  // (texture and stream-cache frames, the resolution latch, the memory report, the idle pipelines and spare buffers)
+  // after the present: the frame goes to the GPU and the display first, and the bookkeeping runs while the GPU draws
+  // it (fnxf_xiii's vsync timing: 15-37 ms spikes in it held the submit back, and the frame missed its refresh). It
+  // still comes before the next frame's commands (one render thread).
+  static const bool after = REXCVAR_GET(banjo_renut_bookkeeping_after_present);
+  // Port 169 (banjo_renut_scaler_crop): the scaler's source rect, given (D3DVIDEO_SCALER_PARAMETERS: a D3DRECT first) or
+  // the device's own (SetScalerParameters' copy at +0x3584).
+  static const bool crop = REXCVAR_GET(banjo_renut_scaler_crop);
+  std::array<i32, 4> scaler{};
+  if (crop) {
+    const be_u32 *p = parameters ? GuestPtr<const be_u32>(parameters)
+                                 : (device_va ? GuestPtr<const be_u32>(device_va + kDeviceOffsetScalerParameters)
+                                              : nullptr);
+    if (p)
+      for (int i = 0; i < 4; ++i)
+        scaler[i] = i32(u32(p[i]));
+  }
+  render_thread::QueueFrame([front_buffer, swap_ordinal, scaler] {
     PresentImage image;
     {
       std::lock_guard lock(State().mutex);
-      image = FrontBufferImageLocked(front_buffer);
+      image = crop ? FrontBufferImageLocked(front_buffer, scaler.data()) : FrontBufferImageLocked(front_buffer);
       if (image.texture)
         State().last_front_buffer = front_buffer;
-      AdvanceTextureFrameLocked();
-      AdvanceStreamCacheFrameLocked();
-      LatchResolutionScaleLocked();
+      if (!after) {
+        AdvanceTextureFrameLocked();
+        AdvanceStreamCacheFrameLocked();
+        LatchResolutionScaleLocked();
+      }
     }
-    MaybeReportMemory();
-    ReleaseIdlePrebuiltPipelines();  // banjo-nx (2026-10-28, the heap)
-    ReleaseSpareBuffersWhenHeapShort();
+    if (!after) {
+      MaybeReportMemory();
+      ReleaseIdlePrebuiltPipelines();  // banjo-nx (2026-10-28, the heap)
+      ReleaseSpareBuffersWhenHeapShort();
+    }
     // The front buffer is the texture the game resolved the frame into.
     Video::NotePresentingSwap(swap_ordinal);  // banjo-nx (2026-10-20): the probe's "input -> GPU done"
+    banjo::display_sync::HoldPresentForCadence(swap_ordinal);  // port 697 (street12_present_two_refreshes, off): even 30 fps steps
     Video::Present(image.texture ? &image : nullptr);
+    if (after) {
+      rex::latency::NotePresented(swap_ordinal);  // banjo-nx (2026-10-19, input latency)
+      banjo::display_sync::NotePresented(swap_ordinal);  // banjo-nx (2026-10-19, latency batch 3)
+      {
+        std::lock_guard lock(State().mutex);
+        ::renut::gpu::SyncPipelineListLocked();  // banjo-nx (2026-10-20): the list's new records to the card
+        AdvanceTextureFrameLocked();
+        AdvanceStreamCacheFrameLocked();
+        LatchResolutionScaleLocked();
+      }
+      MaybeReportMemory();
+      ReleaseIdlePrebuiltPipelines();  // banjo-nx (2026-10-28, the heap)
+      ReleaseSpareBuffersWhenHeapShort();
+      return;
+    }
     {
       std::lock_guard lock(State().mutex);
       ::renut::gpu::SyncPipelineListLocked();  // banjo-nx (2026-10-20): the list's new records to the card
@@ -1019,7 +1233,7 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 /*parameters*/) {
     native::RewindRing(native::DeviceAt(device_va));
     native::ResetAllState(native::DeviceAt(device_va));
   }
-  renutFrameLimit();
+  renutFrameLimit();  // katamari-nx: the player's frame_cap; the game's frames end here (it never calls Present)
 }
 
 // void D3DDevice_InsertCallback(D3DDevice*, D3DCALLBACKTYPE, D3DCALLBACK pCallback,
@@ -1044,7 +1258,7 @@ void D3DDevice_InsertCallback_hook(u32 device, u32 /*type*/, u32 callback, u32 c
 
 constexpr u32 kDeviceOffsetReferenceCount = 0x3C;
 constexpr u32 kDeviceOffsetOwnerThread = 0x2A88;
-constexpr u32 kDeviceCapsVa = 0x820FC1F8;  // N&B's constant D3DCAPS9 (katamari-nx: 0x82161B30->0x820FC1F8)
+constexpr u32 kDeviceCapsVa = 0x820FC1F8;  // N&B's constant D3DCAPS9 (katamari-nx: 0x82161B30->0x820FC1F8) (tekken6-nx: unused, GetDeviceCaps is not hooked in Tekken 6)
 constexpr u32 kDeviceCapsSize = 0x130;
 // katamari-nx: XDK 2.0.5632 has no D3D_IsFusion and no such word (N&B's 0x82DC67D4); 0 = not a Fusion GPU.
 constexpr u32 kFusionVa = 0;      // non-zero on a Fusion GPU
@@ -1193,9 +1407,8 @@ std::array<u16, 1024> GammaTable(bool inverse) {
   return table;
 }
 
-// The device's gamma (+0x3A9C, red, green, blue: 256 words each) for the
-// display to pick up; the renderer presents without it.
-constexpr u32 kDeviceOffsetGammaRamp = 0x3A9C;  // katamari-nx: 0x3A9C->0x3A84 (tekken6-nx: N&B layout, 0x3A84->0x3A9C)
+// The device's gamma (kDeviceOffsetGammaRamp, with the device's other offsets above: red, green, blue, 256 words
+// each) for the display to pick up; the renderer presents without it.
 
 void StoreGamma(native::Device d, const be_u16 (&corrected)[768]) {
   if (std::memcmp(corrected, d.bytes + kDeviceOffsetGammaRamp, sizeof(corrected)) == 0)
@@ -1210,12 +1423,13 @@ void StoreGamma(native::Device d, const be_u16 (&corrected)[768]) {
     d.SetW(0x5D94, d.W(0x5D94) | 0x80000000u);  // katamari-nx: 0x5D94->0x56E8, 0x5D94->0x56E8 (tekken6-nx: N&B layout, 0x56E8->0x5D94, 0x56E8->0x5D94)
   }
   std::memcpy(d.bytes + kDeviceOffsetGammaRamp, corrected, sizeof(corrected));
-  d.SetW(0x4144, d.W(0x4144) | 2);  // katamari-nx: 0x4144->0x412C, 0x4144->0x412C (tekken6-nx: N&B layout, 0x412C->0x4144, 0x412C->0x4144)
+  d.SetW(kDeviceOffsetGammaUpdateFlags, d.W(kDeviceOffsetGammaUpdateFlags) | 2);  // katamari-nx: 0x4144->0x412C
 }
 
 // D3DDevice_SetGammaRamp's work: the ramp (D3DGAMMARAMP, 3 x 256 words)
 // through the gamma table (GammaRampCorrected 0x826593F8).
 void SetGammaRamp(native::Device d, const u16 *ramp) {
+  g_gamma_piecewise = false;  // halo3-nx
   const std::array<u16, 1024> table = GammaTable(false);
   be_u16 corrected[768];
   for (u32 i = 0; i < 768; ++i)
@@ -1226,6 +1440,7 @@ void SetGammaRamp(native::Device d, const u16 *ramp) {
 // D3DDevice_SetPWLGamma's: D3DPWLGAMMA (3 x 128 {base, delta}) through the
 // table (sub_82659490), each segment's end clamped to 0x3FF.
 void SetPWLGamma(native::Device d, const u16 *pwl) {
+  g_gamma_piecewise = true;  // halo3-nx
   const std::array<u16, 1024> table = GammaTable(false);
   be_u16 corrected[768];
   for (u32 c = 0; c < 3; ++c) {
@@ -1257,6 +1472,21 @@ void D3DDevice_SetGammaRamp_hook(u32 device_va, u32 ramp_va) {
   SetGammaRamp(d, ramp);
 }
 
+// Port 173 (from rehatched-nx, its commit 9d93d896): XDK 2.0.9407 (and 11164, docs/xdk-notes.md) keeps the Flags
+// argument, (D3DDevice*, DWORD Flags, ramp): the two-argument hooks would read Flags as the ramp's address. ilomilo-nx
+// (2026-11-25): XDK 2.0.5632 keeps it too: Katamari's SetGammaRamp sub_824DE218 and SetPWLGamma sub_824DE2F8 both begin
+// mr r31,r3; mr r4,r5; li r5,0 (the ramp is r5), so the base binds these forms
+// (renut-ultimate port 286); a port at any XDK checks its own and binds these at the two functions' addresses in place of
+// the two-argument hooks (BANJO_RENUT_HOOK(sub_<address>, D3DDevice_SetGammaRamp_flags_hook), and the PWL one).
+void D3DDevice_SetGammaRamp_hook(u32 device_va, u32 ramp_va);
+void D3DDevice_SetPWLGamma_hook(u32 device_va, u32 pwl_va);
+[[maybe_unused]] void D3DDevice_SetGammaRamp_flags_hook(u32 device_va, u32 /*flags*/, u32 ramp_va) {
+  D3DDevice_SetGammaRamp_hook(device_va, ramp_va);
+}
+[[maybe_unused]] void D3DDevice_SetPWLGamma_flags_hook(u32 device_va, u32 /*flags*/, u32 pwl_va) {
+  D3DDevice_SetPWLGamma_hook(device_va, pwl_va);
+}
+
 // void D3DDevice_SetPWLGamma(D3DDevice*, const D3DPWLGAMMA*) [0x8261FAD0]
 // (TU3's build dropped the unused Flags between them)
 void D3DDevice_SetPWLGamma_hook(u32 device_va, u32 pwl_va) {
@@ -1277,6 +1507,13 @@ void D3D_InitializeApiState_hook(u32 device) {
   InitializeApiState(native::DeviceAt(device));
 }
 u32 D3D_InitializePresentationParameters_hook(u32 device, u32 parameters) {
+  // Port 512 (vivapinata-nx 7cd9761f, 2026-12-02): port 496's frame_cap "Game" read the presentation interval only in
+  // InitializeTitleDevice (Direct3D_CreateDevice's path). A game that sets its device up with its own init calls this
+  // instead (Viva Pinata: sub_821C0480 calls the init sub_8246BB88 itself), so "Game" never saw its interval 2 and
+  // paced as "Off". Every path through the presentation parameters passes here: read it here as well (a reset's new
+  // parameters too). frame_cap "Off" or a number still decides as before.
+  if (parameters)
+    renutSetPresentationInterval(LoadGuestU32(parameters + 52));
   return InitializePresentationParameters(native::DeviceAt(device), parameters) ? 1 : 0;
 }
 void D3D_CDevice_Uninitialize_hook(u32 device) {
@@ -1291,8 +1528,8 @@ void RewindRing(Device device) {
   if (!device || !g_ring_sink)
     return;
   device.SetW(off::Ring, g_ring_sink);
-  device.SetW(off::RingLimit, g_ring_sink + kRingSinkSize);
-  device.SetW(off::RingGuarantee, g_ring_sink + kRingSinkSize - kRingSinkGuaranteeMargin);
+  device.SetW(off::RingLimit, g_ring_sink + RingSinkSize());
+  device.SetW(off::RingGuarantee, g_ring_sink + RingSinkSize() - kRingSinkGuaranteeMargin);
 }
 
 u32 KickOff(u32 device_va) {
@@ -1323,10 +1560,10 @@ void SetFence(u32 device_va) {
   if (bytes[kDeviceOffsetFlags2] & kDeviceFlagImmediateFences) {
     Device d = DeviceAt(device_va);
     const u32 fence = d.W(off::FenceTag);
-    if (!d.W(0x541C)) {  // katamari-nx: 0x541C->0x5404 (tekken6-nx: N&B layout, 0x5404->0x541C)
+    if (!d.W(off::FenceNoWrite)) {  // port 435: named in d3d_native.h
       if (auto *completion = GuestPtr<be_u32>(d.W(off::FenceCompletion))) {
         completion[0] = fence;
-        completion[1] = (d.W(0x3A48) & 3) | d.W(off::Ring);  // katamari-nx: 0x3A48->0x3A30 (tekken6-nx: N&B layout, 0x3A30->0x3A48)
+        completion[1] = (d.W(off::FenceRingBits) & 3) | d.W(off::Ring);  // port 435
       }
     }
     d.SetW(off::FenceTag, fence + 2);
@@ -1338,35 +1575,35 @@ void SetFence(u32 device_va) {
 
 } // namespace renut::gpu::native
 
-BANJO_RENUT_HOOK(sub_824D5008, D3DDevice_InsertCallback_hook);  // D3DDevice_InsertCallback  // katamari-nx: N&B sub_821CAF18, signature 0.88 (next 0.59) (tekken6-nx: hook at Tekken sub_824D5008 (katamari sub_824E0590))
-BANJO_RENUT_HOOK(sub_824D9440, D3DDevice_AddRef_hook);  // D3DDevice_AddRef  // katamari-nx: N&B sub_82634AD0, signature 1.00 (next 0.43) (tekken6-nx: hook at Tekken sub_824D9440 (katamari sub_824D01C8))
-BANJO_RENUT_HOOK(sub_824D95D8, D3DDevice_AcquireThreadOwnership_hook);  // D3DDevice_AcquireThreadOwnership  // katamari-nx: N&B sub_82634B40, signature 1.00 (next 0.78) (tekken6-nx: hook at Tekken sub_824D95D8 (katamari sub_824D0430))
-BANJO_RENUT_HOOK(sub_824D9618, D3DDevice_ReleaseThreadOwnership_hook);  // D3DDevice_ReleaseThreadOwnership  // katamari-nx: N&B sub_82634B80, signature 1.00 (next 0.46) (tekken6-nx: hook at Tekken sub_824D9618 (katamari sub_824D0470))
-BANJO_RENUT_UNHOOKED_HOOK(sub_824E6410, D3DDevice_GetDeviceCaps_hook);  // D3DDevice_GetDeviceCaps  // katamari-nx: N&B sub_82641480, D3DDevice_GetDeviceCaps: memcpy(out, 0x820FC1F8, 304), N&B's memcpy(out, 0x82161B30, 304) (tekken6-nx: not in Tekken, unhooked (katamari sub_824E6410))
+BANJO_RENUT_HOOK(sub_824D5008, D3DDevice_InsertCallback_hook);  // D3DDevice_InsertCallback  // katamari-nx: N&B sub_821CAF18, signature 0.88 (next 0.59) (tekken6-nx: Tekken sub_824D5008, from katamari sub_824E0590)
+BANJO_RENUT_HOOK(sub_824D9440, D3DDevice_AddRef_hook);  // D3DDevice_AddRef  // katamari-nx: N&B sub_82634AD0, signature 1.00 (next 0.43) (tekken6-nx: Tekken sub_824D9440, from katamari sub_824D01C8)
+BANJO_RENUT_HOOK(sub_824D95D8, D3DDevice_AcquireThreadOwnership_hook);  // D3DDevice_AcquireThreadOwnership  // katamari-nx: N&B sub_82634B40, signature 1.00 (next 0.78) (tekken6-nx: Tekken sub_824D95D8, from katamari sub_824D0430)
+BANJO_RENUT_HOOK(sub_824D9618, D3DDevice_ReleaseThreadOwnership_hook);  // D3DDevice_ReleaseThreadOwnership  // katamari-nx: N&B sub_82634B80, signature 1.00 (next 0.46) (tekken6-nx: Tekken sub_824D9618, from katamari sub_824D0470)
+BANJO_RENUT_UNHOOKED_HOOK(sub_824E6410, D3DDevice_GetDeviceCaps_hook);  // D3DDevice_GetDeviceCaps  // katamari-nx: N&B sub_82641480, D3DDevice_GetDeviceCaps: memcpy(out, 0x820FC1F8, 304), N&B's memcpy(out, 0x82161B30, 304) (tekken6-nx: not hooked in Tekken 6, from katamari sub_824E6410)
 BANJO_RENUT_UNHOOKED_HOOK(sub_82641498, D3DDevice_GetDisplayMode_hook);  // D3DDevice_GetDisplayMode  // katamari-nx: not hooked (signature too weak or ambiguous (sub_824E67A0 0.38, next 0.35))
 BANJO_RENUT_UNHOOKED_HOOK(sub_8225D1D0, D3DDevice_BlockOnFence_hook);  // D3DDevice_BlockOnFence  // katamari-nx: not hooked (signature too weak or ambiguous (sub_824E8610 0.51, next 0.51))
-BANJO_RENUT_HOOK(sub_824D9EB0, D3D_SynchronizeToPresentationInterval_hook);  // D3D_SynchronizeToPresentationInterval  // katamari-nx: N&B sub_82258778, D3D_SynchronizeToPresentationInterval: called by Present before the resolve; sig 0.72/0.39 (tekken6-nx: hook at Tekken sub_824D9EB0 (katamari sub_824E89E8))
+BANJO_RENUT_HOOK(sub_824D9EB0, D3D_SynchronizeToPresentationInterval_hook);  // D3D_SynchronizeToPresentationInterval  // katamari-nx: N&B sub_82258778, D3D_SynchronizeToPresentationInterval: called by Present before the resolve; sig 0.72/0.39 (tekken6-nx: Tekken sub_824D9EB0, from katamari sub_824E89E8)
 BANJO_RENUT_UNHOOKED_HOOK(sub_8263D4B8, D3DResource_GetDevice_hook);  // D3DResource_GetDevice  // katamari-nx: not hooked (signature too weak or ambiguous (sub_824E8610 0.43, next 0.43))
 BANJO_RENUT_UNHOOKED_HOOK(sub_82BC8078, D3D_IsFusion_hook);  // D3D_IsFusion  // katamari-nx: not hooked (signature too weak or ambiguous (sub_824903A8 0.56, next 0.43))
-BANJO_RENUT_HOOK(sub_824D29D0, D3DDevice_SetGammaRamp_hook);  // D3DDevice_SetGammaRamp  // katamari-nx: N&B sub_82636F48, D3DDevice_SetGammaRamp: InitializePresentationParameters calls it, then SetPWLGamma, in N&B's order; sig 0.63 for both (tekken6-nx: hook at Tekken sub_824D29D0 (katamari sub_824DE218))
-BANJO_RENUT_HOOK(sub_824D2AA0, D3DDevice_SetPWLGamma_hook);  // D3DDevice_SetPWLGamma  // katamari-nx: N&B sub_82637018, D3DDevice_SetPWLGamma: as above (tekken6-nx: hook at Tekken sub_824D2AA0 (katamari sub_824DE2F8))
-BANJO_RENUT_HOOK(sub_824D99F0, Direct3D_CreateDevice_hook);  // Direct3D_CreateDevice  // katamari-nx: N&B sub_82634990, Direct3D_CreateDevice: allocates the 0x5700 device (li r3,22272 / 128 alignment, sub_824D0240), calls the device init sub_824E18D0 (XenonGpu_Initialize, InitializePresentationParameters, InitializeApiState); sig 0.39 because N&B inlines that init (tekken6-nx: hook at Tekken sub_824D99F0 (katamari sub_824D0598))
-BANJO_RENUT_HOOK(sub_824D9580, D3DDevice_Release_hook);  // D3DDevice_Release  // katamari-nx: N&B sub_82634AE8, signature 1.00 (next 0.59) (tekken6-nx: hook at Tekken sub_824D9580 (katamari sub_824D0368))
-BANJO_RENUT_HOOK(sub_824E0230, D3D_XenonGpu_Initialize_hook);  // D3D_XenonGpu_Initialize  // katamari-nx: N&B sub_8264B748, D3D_XenonGpu_Initialize: called by the device init sub_824E18D0 after the -1 words; sig 0.66/0.23 (tekken6-nx: hook at Tekken sub_824E0230 (katamari sub_824ED278))
-BANJO_RENUT_HOOK(sub_824E2528, D3D_InitializeApiState_hook);  // D3D_InitializeApiState  // katamari-nx: N&B sub_82641BC8, D3D_InitializeApiState: called by the device init; reads PresentInterval +13572 and BehaviorFlags +22264; sig 0.58/0.25 (tekken6-nx: hook at Tekken sub_824E2528 (katamari sub_824E11A0))
-BANJO_RENUT_HOOK(sub_824E2790, D3D_InitializePresentationParameters_hook);  // D3D_InitializePresentationParameters  // katamari-nx: N&B sub_82641EA8, D3D_InitializePresentationParameters: makes the auto surfaces (+14800..14808) with CreateTexture / CreateSurface; sig 0.65/0.27 (tekken6-nx: hook at Tekken sub_824E2790 (katamari sub_824E1408))
-BANJO_RENUT_HOOK(sub_824E2F80, D3D_CDevice_Uninitialize_hook);  // D3D_CDevice_Uninitialize  // katamari-nx: N&B sub_82642568, D3D_CDevice_Uninitialize: VdShutdownEngines, VdSetGraphicsInterruptCallback; sig 0.40/0.26 (tekken6-nx: hook at Tekken sub_824E2F80 (katamari sub_824E1B50))
-BANJO_RENUT_HOOK(sub_824D4CE8, KickOff_hook);  // D3D_CDevice_KickOff  // katamari-nx: N&B sub_821DFFF0, signature 0.80 (next 0.41) (tekken6-nx: hook at Tekken sub_824D4CE8 (katamari sub_824E0298))
-BANJO_RENUT_HOOK(sub_824D4B60, KickOffSegment_hook);  // D3D_CDevice_KickOffSegment  // katamari-nx: N&B sub_821DFC08, D3D_CDevice_KickOffSegment: sig 0.71/0.31; CommandBuffer +13492, InKickOff +13216 as the zones say (tekken6-nx: hook at Tekken sub_824D4B60 (katamari sub_824E0110))
-BANJO_RENUT_HOOK(sub_824D4F18, BeginRingBig_hook);  // D3D_CDevice_BeginRingBig  // katamari-nx: N&B sub_821C7360, D3D_CDevice_BeginRingBig: sig 0.67/0.32 (tekken6-nx: hook at Tekken sub_824D4F18 (katamari sub_824E04B0))
-BANJO_RENUT_UNHOOKED_HOOK(sub_8255A200, BeginRingManual_hook);  // D3D_CDevice_BeginRingManual  // katamari-nx: N&B sub_82A6DD88, signature 1.00 (next 0.46) (tekken6-nx: not in Tekken, unhooked (katamari sub_8255A200))
-BANJO_RENUT_HOOK(sub_824D3BF0, RingBufferDeviceAllocate_hook);  // D3D_RingBufferDeviceAllocate  // katamari-nx: N&B sub_821FC4B8, D3D_RingBufferDeviceAllocate: sig 0.61/0.31 (tekken6-nx: hook at Tekken sub_824D3BF0 (katamari sub_824DF3F0))
+BANJO_RENUT_HOOK(sub_824D29D0, D3DDevice_SetGammaRamp_flags_hook);  // D3DDevice_SetGammaRamp  // katamari-nx: N&B sub_82636F48, D3DDevice_SetGammaRamp: InitializePresentationParameters calls it, then SetPWLGamma, in N&B's order; sig 0.63 for both (tekken6-nx: Tekken sub_824D29D0, from katamari sub_824DE218)
+BANJO_RENUT_HOOK(sub_824D2AA0, D3DDevice_SetPWLGamma_flags_hook);  // D3DDevice_SetPWLGamma  // katamari-nx: N&B sub_82637018, D3DDevice_SetPWLGamma: as above (tekken6-nx: Tekken sub_824D2AA0, from katamari sub_824DE2F8)
+BANJO_RENUT_HOOK(sub_824D99F0, Direct3D_CreateDevice_hook);  // Direct3D_CreateDevice  // katamari-nx: N&B sub_82634990, Direct3D_CreateDevice: allocates the 0x5700 device (li r3,22272 / 128 alignment, sub_824D0240), calls the device init sub_824E18D0 (XenonGpu_Initialize, InitializePresentationParameters, InitializeApiState); sig 0.39 because N&B inlines that init (tekken6-nx: Tekken sub_824D99F0, from katamari sub_824D0598)
+BANJO_RENUT_HOOK(sub_824D9580, D3DDevice_Release_hook);  // D3DDevice_Release  // katamari-nx: N&B sub_82634AE8, signature 1.00 (next 0.59) (tekken6-nx: Tekken sub_824D9580, from katamari sub_824D0368)
+BANJO_RENUT_HOOK(sub_824E0230, D3D_XenonGpu_Initialize_hook);  // D3D_XenonGpu_Initialize  // katamari-nx: N&B sub_8264B748, D3D_XenonGpu_Initialize: called by the device init sub_824E18D0 after the -1 words; sig 0.66/0.23 (tekken6-nx: Tekken sub_824E0230, from katamari sub_824ED278)
+BANJO_RENUT_HOOK(sub_824E2528, D3D_InitializeApiState_hook);  // D3D_InitializeApiState  // katamari-nx: N&B sub_82641BC8, D3D_InitializeApiState: called by the device init; reads PresentInterval +13572 and BehaviorFlags +22264; sig 0.58/0.25 (tekken6-nx: Tekken sub_824E2528, from katamari sub_824E11A0)
+BANJO_RENUT_HOOK(sub_824E2790, D3D_InitializePresentationParameters_hook);  // D3D_InitializePresentationParameters  // katamari-nx: N&B sub_82641EA8, D3D_InitializePresentationParameters: makes the auto surfaces (+14800..14808) with CreateTexture / CreateSurface; sig 0.65/0.27 (tekken6-nx: Tekken sub_824E2790, from katamari sub_824E1408)
+BANJO_RENUT_HOOK(sub_824E2F80, D3D_CDevice_Uninitialize_hook);  // D3D_CDevice_Uninitialize  // katamari-nx: N&B sub_82642568, D3D_CDevice_Uninitialize: VdShutdownEngines, VdSetGraphicsInterruptCallback; sig 0.40/0.26 (tekken6-nx: Tekken sub_824E2F80, from katamari sub_824E1B50)
+BANJO_RENUT_HOOK(sub_824D4CE8, KickOff_hook);  // D3D_CDevice_KickOff  // katamari-nx: N&B sub_821DFFF0, signature 0.80 (next 0.41) (tekken6-nx: Tekken sub_824D4CE8, from katamari sub_824E0298)
+BANJO_RENUT_HOOK(sub_824D4B60, KickOffSegment_hook);  // D3D_CDevice_KickOffSegment  // katamari-nx: N&B sub_821DFC08, D3D_CDevice_KickOffSegment: sig 0.71/0.31; CommandBuffer +13492, InKickOff +13216 as the zones say (tekken6-nx: Tekken sub_824D4B60, from katamari sub_824E0110)
+BANJO_RENUT_HOOK(sub_824D4F18, BeginRingBig_hook);  // D3D_CDevice_BeginRingBig  // katamari-nx: N&B sub_821C7360, D3D_CDevice_BeginRingBig: sig 0.67/0.32 (tekken6-nx: Tekken sub_824D4F18, from katamari sub_824E04B0)
+BANJO_RENUT_UNHOOKED_HOOK(sub_8255A200, BeginRingManual_hook);  // D3D_CDevice_BeginRingManual  // katamari-nx: N&B sub_82A6DD88, signature 1.00 (next 0.46) (tekken6-nx: not hooked in Tekken 6, from katamari sub_8255A200)
+BANJO_RENUT_HOOK(sub_824D3BF0, RingBufferDeviceAllocate_hook);  // D3D_RingBufferDeviceAllocate  // katamari-nx: N&B sub_821FC4B8, D3D_RingBufferDeviceAllocate: sig 0.61/0.31 (tekken6-nx: Tekken sub_824D3BF0, from katamari sub_824DF3F0)
 BANJO_RENUT_UNHOOKED_HOOK(sub_821FC318, AllocateInlineData_hook);  // D3D_CDevice_AllocateInlineData  // katamari-nx: not hooked (signature too weak or ambiguous (sub_824DFF98 0.38, next 0.31))
-BANJO_RENUT_HOOK(sub_824D5060, D3DDevice_SetRingBufferParameters_hook);  // D3DDevice_SetRingBufferParameters  // katamari-nx: N&B sub_82640090, D3DDevice_SetRingBufferParameters: the VdInitializeRingBuffer caller; sig 0.70/0.21 (tekken6-nx: hook at Tekken sub_824D5060 (katamari sub_824E05E8))
-BANJO_RENUT_HOOK(sub_824DA2E0, D3DDevice_Swap_hook);  // D3DDevice_Swap  // katamari-nx: N&B sub_822554F8, D3DDevice_Swap: the only VdSwap caller; sig 0.53/0.26 (tekken6-nx: hook at Tekken sub_824DA2E0 (katamari sub_824E8E90))
+BANJO_RENUT_HOOK(sub_824D5060, D3DDevice_SetRingBufferParameters_hook);  // D3DDevice_SetRingBufferParameters  // katamari-nx: N&B sub_82640090, D3DDevice_SetRingBufferParameters: the VdInitializeRingBuffer caller; sig 0.70/0.21 (tekken6-nx: Tekken sub_824D5060, from katamari sub_824E05E8)
+BANJO_RENUT_HOOK(sub_824DA2E0, D3DDevice_Swap_hook);  // D3DDevice_Swap  // katamari-nx: N&B sub_822554F8, D3DDevice_Swap: the only VdSwap caller; sig 0.53/0.26 (tekken6-nx: Tekken sub_824DA2E0, from katamari sub_824E8E90)
 BANJO_RENUT_UNHOOKED_HOOK_SHARED(sub_82640818, D3DDevice_BeginCommandBuffer_hook);  // D3DDevice_BeginCommandBuffer  // katamari-nx: not hooked (D3DDevice_BeginCommandBuffer: no clear counterpart (sig 0.27); census first)
 BANJO_RENUT_UNHOOKED_HOOK(sub_82640DE8, D3DDevice_EndCommandBuffer_hook);  // D3DDevice_EndCommandBuffer  // katamari-nx: not hooked (D3DDevice_EndCommandBuffer: no clear counterpart (sig 0.49/0.48))
 BANJO_RENUT_UNHOOKED_HOOK_SHARED(sub_821F1A78, D3DDevice_RunCommandBuffer_hook);  // D3DDevice_RunCommandBuffer  // katamari-nx: not hooked (D3DDevice_RunCommandBuffer: no clear counterpart (sig 0.50/0.48))
-BANJO_RENUT_HOOK(sub_824D3F08, BlockOnFence_hook);  // D3D_CDevice_BlockOnFence  // katamari-nx: N&B sub_8225D370, D3D_CDevice_BlockOnFence: sig 0.55/0.32 (tekken6-nx: hook at Tekken sub_824D3F08 (katamari sub_824DFC48))
-BANJO_RENUT_HOOK(sub_824D9458, CBlocker_Check_hook);  // D3D_CBlocker_Check  // katamari-nx: N&B sub_82634740, D3D_CBlocker_Check: sig 0.66/0.26 (tekken6-nx: hook at Tekken sub_824D9458 (katamari sub_824D0290))
-BANJO_RENUT_HOOK(sub_824D4E20, IsFencePending_hook);  // D3DDevice_IsFencePending  // katamari-nx: N&B sub_8225D468, D3DDevice_IsFencePending: sig 0.71/0.47 (tekken6-nx: hook at Tekken sub_824D4E20 (katamari sub_824E03D0))
+BANJO_RENUT_HOOK(sub_824D3F08, BlockOnFence_hook);  // D3D_CDevice_BlockOnFence  // katamari-nx: N&B sub_8225D370, D3D_CDevice_BlockOnFence: sig 0.55/0.32 (tekken6-nx: Tekken sub_824D3F08, from katamari sub_824DFC48)
+BANJO_RENUT_HOOK(sub_824D9458, CBlocker_Check_hook);  // D3D_CBlocker_Check  // katamari-nx: N&B sub_82634740, D3D_CBlocker_Check: sig 0.66/0.26 (tekken6-nx: Tekken sub_824D9458, from katamari sub_824D0290)
+BANJO_RENUT_HOOK(sub_824D4E20, IsFencePending_hook);  // D3DDevice_IsFencePending  // katamari-nx: N&B sub_8225D468, D3DDevice_IsFencePending: sig 0.71/0.47 (tekken6-nx: Tekken sub_824D4E20, from katamari sub_824E03D0)

@@ -249,7 +249,7 @@ using namespace renut::gpu;
 //                   BOOL *hidef): the screen size for the video mode, 1280x720
 // for every HD mode. Widened here.
 REX_EXTERN(__imp__sub_823BB7C0);
-BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_823BB7C0) {  // tekken6-nx: N&B game function, not hooked in Tekken
+BANJO_RENUT_HOOK_RAW(sub_823BB7C0) {
   const u32 width_va = ctx.r5.u32;
   const u32 height_va = ctx.r6.u32;
   __imp__sub_823BB7C0(ctx, base);
@@ -260,7 +260,7 @@ BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_823BB7C0) {  // tekken6-nx: N&B game function,
 
 // void sub_822E8660(): the screen pools and the textures over them, once.
 REX_EXTERN(__imp__sub_822E8660);
-BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_822E8660) {  // tekken6-nx: N&B game function, not hooked in Tekken
+BANJO_RENUT_HOOK_RAW(sub_822E8660) {
   const bool creates = LoadU32(kPoolsCreatedVa) == 0;
   t_sizing_pools = creates && Widened();
   __imp__sub_822E8660(ctx, base);
@@ -272,7 +272,7 @@ BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_822E8660) {  // tekken6-nx: N&B game function,
 // LPVOID sub_82333708(SIZE_T size, int alignment, DWORD protect): the game's
 // XPhysicalAlloc.
 REX_EXTERN(__imp__sub_82333708);
-BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_82333708) {  // tekken6-nx: N&B game function, not hooked in Tekken
+BANJO_RENUT_HOOK_RAW(sub_82333708) {
   if (t_sizing_pools)
     ctx.r3.u64 = PoolAllocationBytes(ctx.r3.u32);
   __imp__sub_82333708(ctx, base);
@@ -280,21 +280,21 @@ BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_82333708) {  // tekken6-nx: N&B game function,
 
 // float sub_82208C50(): the active camera's projection aspect.
 REX_EXTERN(__imp__sub_82208C50);
-BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_82208C50) {  // tekken6-nx: N&B game function, not hooked in Tekken
+BANJO_RENUT_HOOK_RAW(sub_82208C50) {
   __imp__sub_82208C50(ctx, base);
   WidenAspect(ctx, CameraAspectMode());
 }
 
 // float sub_822050D0(): the projection aspect for the console's mode.
 REX_EXTERN(__imp__sub_822050D0);
-BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_822050D0) {  // tekken6-nx: N&B game function, not hooked in Tekken
+BANJO_RENUT_HOOK_RAW(sub_822050D0) {
   __imp__sub_822050D0(ctx, base);
   WidenAspect(ctx, LoadU32(kConsoleAspectModeVa));
 }
 
 // HRESULT XuiRenderSetViewTransform(HXUIDC, const D3DXMATRIX *) [0x821D55E8]
 REX_EXTERN(__imp__sub_821D55E8);
-BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_821D55E8) {  // tekken6-nx: N&B game function, not hooked in Tekken
+BANJO_RENUT_HOOK_RAW(sub_821D55E8) {
   CenterXuiView(ctx.r4.u32);
   __imp__sub_821D55E8(ctx, base);
 }
@@ -302,7 +302,7 @@ BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_821D55E8) {  // tekken6-nx: N&B game function,
 // int sub_823B7338(app): starts XUI; its root (app + 8) is sized to the back
 // buffer with XuiElementSetBounds.
 REX_EXTERN(__imp__sub_823B7338);
-BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_823B7338) {  // tekken6-nx: N&B game function, not hooked in Tekken
+BANJO_RENUT_HOOK_RAW(sub_823B7338) {
   t_sizing_xui_root = true;
   __imp__sub_823B7338(ctx, base);
   t_sizing_xui_root = false;
@@ -311,7 +311,7 @@ BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_823B7338) {  // tekken6-nx: N&B game function,
 // HRESULT XuiElementSetBounds(HXUIOBJ, float width, float height) [0x82A27180]:
 // XUI's root keeps the game's 1280 wide.
 REX_EXTERN(__imp__sub_82A27180);
-BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_82A27180) {  // tekken6-nx: N&B game function, not hooked in Tekken
+BANJO_RENUT_HOOK_RAW(sub_82A27180) {
   if (Widened()) {
     const u32 object = ctx.r3.u32;
     if (t_sizing_xui_root)
@@ -326,14 +326,14 @@ BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_82A27180) {  // tekken6-nx: N&B game function,
 // A marker's screen position (screen pixels, from the screen's left) goes to
 // its element in XUI's centred 1280-wide space.
 REX_EXTERN(__imp__sub_825CA958);
-BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_825CA958) {  // tekken6-nx: N&B game function, not hooked in Tekken
+BANJO_RENUT_HOOK_RAW(sub_825CA958) {
   t_placing_marker = true;
   __imp__sub_825CA958(ctx, base);
   t_placing_marker = false;
 }
 
 REX_EXTERN(__imp__sub_825AB958);
-BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_825AB958) {  // tekken6-nx: N&B game function, not hooked in Tekken
+BANJO_RENUT_HOOK_RAW(sub_825AB958) {
   t_placing_marker = true;
   __imp__sub_825AB958(ctx, base);
   t_placing_marker = false;
@@ -341,7 +341,7 @@ BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_825AB958) {  // tekken6-nx: N&B game function,
 
 // HRESULT XuiElementSetPosition(HXUIOBJ, const D3DXVECTOR3 *) [0x82235C88]
 REX_EXTERN(__imp__sub_82235C88);
-BANJO_RENUT_UNHOOKED_HOOK_RAW(sub_82235C88) {  // tekken6-nx: N&B game function, not hooked in Tekken
+BANJO_RENUT_HOOK_RAW(sub_82235C88) {
   if (t_placing_marker && Widened()) {
     if (auto *position = GuestPtr<be_f32>(ctx.r4.u32))
       position[0] = position[0].get() - XuiOffset();
