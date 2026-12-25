@@ -57,8 +57,10 @@
 #include <unordered_map>
 #include <vector>
 
+#include "cpu/tekken_card_mark.h"
 #include "cpu/tekken_skin_gpu.h"
 #include "renut_engine/gpu/render/render_census.h"
+#include "tekken6_update.h"  // NoteCharacterSkinning (the updater's "in the menus")
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -517,8 +519,8 @@ void Native(PPCContext& __restrict ctx, uint8_t* base, const Job& job_info) {
       const uint32_t va = (out + job_info.out_bytes * uint32_t(j)) & ~0xFu;
       // The store cards of the 16-byte stores (REX_CARD: their first byte's page): the first's and the last's.
       // Inline: MarkStoreCardsAt's loop became a memset call a record.
-      base[va >> 12] = 0;
-      base[(va + job_info.out_bytes - 16) >> 12] = 0;
+      tekken::MarkCard(base, va);
+      tekken::MarkCard(base, va + job_info.out_bytes - 16);
       return base + va;
     }, pf, bones);
     if (side_out) {  // tekken_skin_side 1: the guest output swapped into the side buffer as well
@@ -577,7 +579,7 @@ void Check(PPCContext& __restrict ctx, uint8_t* base, const Job& job_info) {
   std::vector<uint8_t> mine(count > 0 ? size_t(count) * bytes : 0);
   if (control) {
     const PPCContext saved = ctx;
-    job_info.original(ctx, base);
+    rex::ppc::CallGuest(job_info.original, ctx, base);
     for (int32_t j = 0; j < count; ++j)
       std::memcpy(mine.data() + size_t(j) * bytes, base + ((out + bytes * uint32_t(j)) & ~0xFu), bytes);
     ctx = saved;
@@ -588,7 +590,7 @@ void Check(PPCContext& __restrict ctx, uint8_t* base, const Job& job_info) {
     const Prefetch pf{ahead, ahead_out, out, bytes};
     Run<kFull>(base, job, [&](int32_t j) { return mine.data() + size_t(j) * bytes; }, pf, bones);
   }
-  job_info.original(ctx, base);
+  rex::ppc::CallGuest(job_info.original, ctx, base);
   const uint64_t n = g_checked.fetch_add(1, std::memory_order_relaxed) + 1;
   if (count > 0) g_records.fetch_add(uint64_t(count), std::memory_order_relaxed);
   for (int32_t j = 0; j < count; ++j) {
@@ -620,14 +622,20 @@ void Dispatch(PPCContext& __restrict ctx, uint8_t* base, const Job& job) {
   } else if (on) {
     Native<kFull>(ctx, base, job);
   } else {
-    job.original(ctx, base);
+    rex::ppc::CallGuest(job.original, ctx, base);
   }
 }
 
 }  // namespace
 
-REX_HOOK_RAW(sub_82548758) { Dispatch<true>(ctx, base, kFullJob); }
-REX_HOOK_RAW(sub_825481F8) { Dispatch<false>(ctx, base, kHalfJob); }
+REX_HOOK_RAW(sub_82548758) {
+  tekken6::update::NoteCharacterSkinning();  // tekken6-nx (2026-12-22): fighters on screen, so not in the menus
+  Dispatch<true>(ctx, base, kFullJob);
+}
+REX_HOOK_RAW(sub_825481F8) {
+  tekken6::update::NoteCharacterSkinning();
+  Dispatch<false>(ctx, base, kHalfJob);
+}
 
 // tekken_skin_gpu_census (2026-12-07, tekken_skin_gpu.h). The jobs' output ranges by start address (a new job at the
 // same start replaces the old one: the outputs are recycled), and the gathers checked against them.

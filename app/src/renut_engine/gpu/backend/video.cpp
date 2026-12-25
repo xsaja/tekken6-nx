@@ -18,6 +18,8 @@ bool SsasrPresentComputeOn();
 #include <system_error>
 #include <vector>
 #include <algorithm>  // blur-nx (2026-11-17, audit #4): std::max
+#include <functional>  // pgr3-nx (2026-12-02, #119): the ring cleaner's work
+#include <set>
 #include <atomic>
 #include <chrono>  // banjo-nx (2026-10-20): banjo_deko3d_latency_trim
 #include <string>
@@ -1044,38 +1046,75 @@ class RingCleaner {
 public:
   // The ranges, cleaned in order; the ticket that Wait takes for them.
   uint64_t Enqueue(std::vector<UploadRing::Range> &&ranges) {
-    if (ranges.empty())
-      return 0;
+    if (ranges.empty()) {
+      // renut-ultimate (audit, 2026-12-15): work handed over and not done yet is waited for even with no range after it.
+      std::lock_guard lock(mutex_);
+      return work_done_ < work_issued_ ? last_work_ticket_ : 0;
+    }
     std::lock_guard lock(mutex_);
     Start();
     for (const UploadRing::Range &r : ranges)
-      queue_.push_back({r, ++last_ticket_});
+      queue_.push_back({r, ++last_ticket_, {}, 0, work_issued_});
     const uint64_t ticket = last_ticket_;
     cv_.notify_one();
     return ticket;
   }
 
+  // pgr3-nx (2026-12-02, the per-draw batch's #119, pgr3_fills_off_thread): work queued with the ranges (the kick's
+  // vertex conversions, which write upload memory): run by the cleaner thread, or by a Wait that takes it, in queue
+  // order; a range queued after it is cleaned only once every work queued before the range is done (whoever runs
+  // either). Returns the work's number (from 1, the render thread's NoteDeferredReads), whose completion is reported to
+  // the render thread in order (DeferredReadsDone).
+  uint64_t EnqueueWork(std::function<void()> &&work) {
+    std::lock_guard lock(mutex_);
+    Start();
+    const uint64_t seq = ++work_issued_;
+    queue_.push_back({UploadRing::Range{}, ++last_ticket_, std::move(work), seq, work_issued_ - 1});
+    last_work_ticket_ = last_ticket_;
+    cv_.notify_one();
+    return seq;
+  }
+
+  // renut-ultimate (audit, 2026-12-15): every work handed over so far is done (video.h, WaitBackgroundReads).
+  void WaitWork() {
+    uint64_t ticket;
+    {
+      std::lock_guard lock(mutex_);
+      if (work_done_ >= work_issued_)
+        return;
+      ticket = last_work_ticket_;
+    }
+    Wait(ticket);
+  }
+
   // Every range up to 'ticket' (all of them for UINT64_MAX) is clean: those not started are cleaned here, and one the
   // thread is cleaning is waited for. (Tickets are in order: a range up to 'ticket' is queued, being cleaned, or done.)
+  // pgr3-nx (#119): work up to 'ticket' is done too (taken here, or waited for).
+  // renut-ultimate (audit, 2026-12-15): two threads may wait at once (the render thread and the command stage): a job one
+  // of them took is in neither the queue nor working_, and the other went on before it was done (a range not clean yet,
+  // or now vertices not converted yet, at its submit). taken_ holds those jobs' tickets, and they are waited for too.
   void Wait(uint64_t ticket) {
     std::unique_lock lock(mutex_);
     if (ticket == UINT64_MAX)
       ticket = last_ticket_;
     for (;;) {
       while (!queue_.empty() && queue_.front().ticket <= ticket) {
-        const Job job = queue_.front();
+        Job job = std::move(queue_.front());
         queue_.pop_front();
-        lock.unlock();
-        Clean(job.range);
-        banjo::renut_gpu::CountKickSubmit(2);
-        lock.lock();
+        taken_.push_back(job.ticket);
+        RunJobLocked(job, lock, 2);
+        taken_.erase(std::find(taken_.begin(), taken_.end(), job.ticket));
+        if (waiters_)
+          done_cv_.notify_all();
       }
-      if (working_ == 0 || working_ > ticket)
+      if (!BusyLocked(ticket))
         return;
       // sasrt-nx (2026-11-11, port 80, sasrt_ring_cleaner_take_over): the range in progress cleaned here too; every range
       // up to 'ticket' is then clean (the queue's were taken above; a later job of the thread has a later ticket).
+      // pgr3-nx (#119): not work, and not a range still waiting for work queued before it.
       static const bool take_over = REXCVAR_GET(sasrt_ring_cleaner_take_over);
-      if (take_over) {
+      if (take_over && working_ != 0 && working_ <= ticket && !working_is_work_ && working_after_work_ <= work_done_ &&
+          !TakenLocked(ticket)) {
         const UploadRing::Range r = working_range_;
         lock.unlock();
         Clean(r);
@@ -1083,7 +1122,9 @@ public:
         return;
       }
       render_thread::WaitScope wait;
-      done_cv_.wait(lock, [&] { return working_ == 0 || working_ > ticket; });
+      ++waiters_;
+      done_cv_.wait(lock, [&] { return !BusyLocked(ticket); });
+      --waiters_;
     }
   }
 
@@ -1091,7 +1132,46 @@ private:
   struct Job {
     UploadRing::Range range;
     uint64_t ticket;
+    std::function<void()> work;  // pgr3-nx (#119): work instead of a range
+    uint64_t work_seq;           // its number (work only)
+    uint64_t after_work;         // the work queued before this job: done before it runs
   };
+
+  // Whether a waiting thread runs a job up to 'ticket' it took (taken_), and whether anyone runs one.
+  bool TakenLocked(uint64_t ticket) const {
+    return std::any_of(taken_.begin(), taken_.end(), [ticket](uint64_t t) { return t <= ticket; });
+  }
+  bool BusyLocked(uint64_t ticket) const { return (working_ != 0 && working_ <= ticket) || TakenLocked(ticket); }
+
+  // pgr3-nx (#119): a job taken from the queue, run with mutex_ held at entry and exit ('counter': CountKickSubmit's).
+  void RunJobLocked(Job &job, std::unique_lock<std::mutex> &lock, int counter) {
+    if (job.after_work > work_done_) {
+      render_thread::WaitScope wait;  // (counted only on the render thread)
+      ++waiters_;
+      done_cv_.wait(lock, [&] { return work_done_ >= job.after_work; });
+      --waiters_;
+    }
+    if (job.work) {
+      lock.unlock();
+      job.work();
+      lock.lock();
+      work_finished_.insert(job.work_seq);
+      while (!work_finished_.empty() && *work_finished_.begin() == work_done_ + 1) {
+        work_finished_.erase(work_finished_.begin());
+        ++work_done_;
+      }
+      const uint64_t done = work_done_;
+      done_cv_.notify_all();
+      lock.unlock();
+      render_thread::DeferredReadsDone(done);
+      lock.lock();
+      return;
+    }
+    lock.unlock();
+    Clean(job.range);
+    banjo::renut_gpu::CountKickSubmit(counter);
+    lock.lock();
+  }
 
   static void Clean(const UploadRing::Range &r) {
 #if defined(__aarch64__)
@@ -1143,14 +1223,13 @@ private:
     for (;;) {
       cv_.wait(lock, [this] { return !queue_.empty(); });
       follow();
-      const Job job = queue_.front();
+      Job job = std::move(queue_.front());
       queue_.pop_front();
       working_ = job.ticket;
       working_range_ = job.range;  // port 80: a waiting submit may clean it too (sasrt_ring_cleaner_take_over)
-      lock.unlock();
-      Clean(job.range);
-      banjo::renut_gpu::CountKickSubmit(1);
-      lock.lock();
+      working_is_work_ = bool(job.work);  // pgr3-nx (#119)
+      working_after_work_ = job.after_work;
+      RunJobLocked(job, lock, 1);
       working_ = 0;
       done_cv_.notify_all();
     }
@@ -1169,6 +1248,13 @@ private:
   uint64_t last_ticket_ = 0, working_ = 0;  // working_: the ticket of the range being cleaned, 0 for none
   UploadRing::Range working_range_{};        // port 80: the range being cleaned (valid while working_ != 0)
   bool started_ = false;
+  // pgr3-nx (#119): work numbered from 1; done: every number up to work_done_ (work_finished_: done out of order).
+  std::set<uint64_t> work_finished_;
+  uint64_t work_issued_ = 0, work_done_ = 0, working_after_work_ = 0;
+  uint64_t last_work_ticket_ = 0;  // the ticket of the work handed over last
+  bool working_is_work_ = false;
+  std::vector<uint64_t> taken_;  // the tickets of the jobs waiting threads run now (Wait)
+  uint32_t waiters_ = 0;         // the threads in done_cv_
 };
 
 bool UseRingCleaner() {
@@ -1283,6 +1369,8 @@ plume::RenderCommandList *SlotList(VideoState &s, uint32_t slot) {
 
 // banjo-nx (2026-11-21, item 5): video_internal.h.
 bool SubmitWasStaged(uint32_t slot) { return g_stage_submit[slot] != 0; }
+// LSFG GPU round (2026-12-17): StageSubmitOn for present.cpp.
+bool StageSubmitPlanned(VideoState &s) { return StageSubmitOn(s); }
 // pgr4-nx (2026-12-05): video_internal.h.
 void WaitStagedKicksLocked() {
   if (g_last_kick_call) {
@@ -1822,6 +1910,18 @@ std::string Video::LatencyTrimReport() {
   return detail::LatencyTrimReport();  // atomics: no lock (the game thread's report)
 }
 
+// pgr3-nx (2026-12-02, the per-draw batch's #119): video.h.
+uint64_t QueueBackgroundReads(std::function<void()> &&work) {
+  if (!detail::UseRingCleaner())
+    return 0;
+  return detail::RingCleaner::Instance().EnqueueWork(std::move(work));
+}
+// renut-ultimate (audit, 2026-12-15): video.h.
+void WaitBackgroundReads() {
+  if (detail::UseRingCleaner())
+    detail::RingCleaner::Instance().WaitWork();
+}
+
 void Video::KickLocked() {
   auto &s = State();
   if (!s.list_open || !IsDeko3D())
@@ -2121,6 +2221,19 @@ void Video::RetireLocked(std::unique_ptr<plume::RenderFramebuffer> framebuffer) 
     auto &s = State();
     s.retired_framebuffers[s.frame].push_back(std::move(framebuffer));
   }
+}
+
+// pgr3-nx (2026-12-14), with a switch here: video.h.
+REXCVAR_DEFINE_BOOL(renut_retire_replaced_framebuffers, true, "Renut",
+                    "Renut's renderer: a framebuffer of the interface scaling, FXAA and SMAA passes that is made again goes "
+                    "once the GPU is done with the frame, not at once: at once the render thread waits for the command "
+                    "stage to play all it holds (PGR3: 232 waits a 10 s, 12 with this). The same picture. false: at once")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+void Video::DropFramebufferLocked(std::unique_ptr<plume::RenderFramebuffer> &framebuffer) {
+  static const bool retire = REXCVAR_GET(renut_retire_replaced_framebuffers);
+  if (retire)
+    RetireLocked(std::move(framebuffer));
+  framebuffer.reset();
 }
 
 void Video::RetireLocked(std::unique_ptr<plume::RenderDescriptorSet> set) {

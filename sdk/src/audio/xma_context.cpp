@@ -10,6 +10,7 @@
 */
 
 #include <algorithm>
+#include <atomic>  // port 810
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -37,6 +38,7 @@
 #include <rex/filesystem.h>
 #include <cmath>
 
+#include <rex/audio/xma/frame_guard.h>  // port 810
 #include <rex/filesystem/xmo.h>  // culdcept-nx (2026-11-20)
 
 #include "xmo_opus.h"
@@ -61,6 +63,18 @@ extern "C" {
 // Credits for most of this code goes to:
 // https://github.com/koolkdev/libertyv/blob/master/libav_wrapper/xma2dec.c
 
+REXCVAR_DEFINE_BOOL(mua_xma_stop_at_buffer_change, false, "Audio",
+                    "mua-nx (port 811): a decode pass ends when the read moves into the other input buffer; the new "
+                    "buffer is decoded from the next kick, after the game's threads have run (Marvel: Ultimate Alliance "
+                    "marks a music buffer valid long before it fills it and copies the data in as the decoder reaches "
+                    "it; decoding on in the same pass read stale packets). NOT exact for a game that fills its buffers "
+                    "first and kicks once: its second buffer waits for the next kick. false (the default): decode on in "
+                    "the same pass, as before");
+REXCVAR_DEFINE_BOOL(xma_frame_guard, true, "Audio",
+                    "mua-nx (port 810): a frame BitStream::Copy cannot copy inside its buffers (a read offset inside the "
+                    "packet header, or a frame shorter than its own header: the copy's unsigned count and source wrap) "
+                    "is skipped like 'no bits to copy', never copied: valid audio is unchanged, a corrupt stream no "
+                    "longer crashes in memcpy. false: copied as before");
 REXCVAR_DEFINE_INT32(audio_dump_xma_s, 0, "Audio",
                      "Diagnostic: seconds of each XMA context that are saved to "
                      "xma_<context>_frames/output_<hz>.wav next to the executable; 0 = none");
@@ -117,6 +131,12 @@ REXCVAR_DEFINE_BOOL(audio_xma_output_done_when_drained, false, "Audio",
 // loop). The guest's own change made during the decode (XMASetLoopData, or a loop's exit: the count set to 0) was undone
 // by storing the snapshot's count back, and the loop went on (as port 57 found for output_buffer_read_offset). A decode
 // and the guest that both change it in one pass: the decode's count, as before.
+// Port 775 (2026-12-14, from edge_of_time_nx 1.0.0): context.h, UpdateContextWord and PublishDecodeProgress.
+REXCVAR_DEFINE_BOOL(xma_context_word_updates, true, "Audio",
+                    "XMA: the game's calls and the decoder change only their own fields of a sound's context, each word "
+                    "at once. false: all 64 bytes read, changed and written back, as before (a change the other side "
+                    "made in between undone: a played buffer offered again, a read offset lost)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(xma_loop_count_guest_kept, true, "Audio",
                     "XMA: a decode stores its loop count back only when it changed it, so the game's own change made "
                     "during the decode (a loop's exit) stays (f3-nx). false: the decode's snapshot always stored back "
@@ -380,6 +400,11 @@ void ResetDumpXma(uint32_t context) {
 }  // namespace
 
 namespace rex::audio {
+
+bool ContextWordUpdates() {  // port 775 (context.h)
+  static const bool on = REXCVAR_GET(xma_context_word_updates);
+  return on;
+}
 
 using stream::BitStream;
 
@@ -1375,7 +1400,7 @@ void XmaContext::NoteProduction(bool produced, uint8_t reason, const XMA_CONTEXT
   const double ms = std::chrono::duration<double, std::milli>(now - silence_from_).count();
   if (ms >= 50.0 && lines.fetch_add(1, std::memory_order_relaxed) < 200) {
     REXLOG_INFO("[xma] silence: context {} spent {:.0f} ms without producing and plays again ({} empty passes, "
-                "last reason {}: 1 flush only, 2 no input, 3 no progress, 4 error; inputs {}{}, current buffer {}, "
+                "last reason {}: 1 flush only, 2 no input, 3 no progress, 4 error, 5 buffer change; inputs {}{}, current buffer {}, "
                 "loops {})",
                 id_, ms, passed_silence_, silence_reason_, uint32_t(data.input_buffer_0_valid),
                 uint32_t(data.input_buffer_1_valid), uint32_t(data.current_buffer), uint32_t(data.loop_count));
@@ -1520,6 +1545,7 @@ bool XmaContext::Work() {
   }
 
   uint8_t silence_reason = 0;  // Measurement only
+  static const bool stop_at_buffer_change = REXCVAR_GET(mua_xma_stop_at_buffer_change);  // port 811
   uint32_t zero_output_iters = 0;
   while (remaining_subframe_blocks_in_output_buffer_ >= minimum_subframe_decode_count) {
     const uint32_t previous_offset = data.input_buffer_read_offset;
@@ -1556,6 +1582,13 @@ bool XmaContext::Work() {
         previous_loop_count == data.loop_count &&
         previous_subframes == current_frame_remaining_subframes_) {
       silence_reason = 3;
+      break;
+    }
+    // Port 811 (mua-nx, mua_xma_stop_at_buffer_change, 2026-12-04): the pass ends where the read moves into the other input
+    // buffer, and the new buffer is decoded from the next kick. The hardware reads a new buffer's packets only as playback
+    // needs them, never in the instant of the change.
+    if (data.current_buffer != previous_buffer && stop_at_buffer_change) {
+      silence_reason = 5;  // Measurement only
       break;
     }
   }
@@ -1924,6 +1957,10 @@ kPacketInfo XmaContext::GetPacketInfo(uint8_t* packet, uint32_t frame_offset) {
 
 void XmaContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
                                     const XMA_CONTEXT_DATA& initial_data, uint8_t* context_ptr) {
+  if (ContextWordUpdates()) {  // port 775
+    PublishDecodeProgress(context_ptr, initial_data, data);
+    return;
+  }
   XMA_CONTEXT_DATA fresh(context_ptr);
 
   static const bool loop_count_guest_kept = REXCVAR_GET(xma_loop_count_guest_kept);  // port 613
@@ -2281,6 +2318,22 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
                   kBytesPerPacketData);
       input_second_half = true;
     }
+  }
+
+  // Port 810 (mua-nx, xma_frame_guard): see rex/audio/xma/frame_guard.h. The line's count is capped.
+  if (REXCVAR_GET(xma_frame_guard) &&
+      !xma::FrameFitsCopy(relative_offset, packet_info.current_frame_size_, kBitsPerPacketHeader, kBitsPerFrameHeader,
+                          uint64_t(kBytesPerPacketData) * 2 * 8, xma_frame_.size())) {
+    static std::atomic<uint32_t> reported{0};
+    if (reported.fetch_add(1, std::memory_order_relaxed) < 16)
+      REXAPU_WARN("XmaContext {}: frame skipped, it does not fit the copy buffers (read offset {}, packet {}, "
+                  "relative offset {}, frame size {} bits) [xma_frame_guard]",
+                  id(), uint32_t(data->input_buffer_read_offset), int(packet_index), relative_offset,
+                  packet_info.current_frame_size_);
+    if (!LoopWholeBuffer(data, next_packet_index, current_input_packet_count)) {
+      AdvanceInputPacket(data, next_packet_index);
+    }
+    return;
   }
 
   std::memcpy(input_buffer_.data(), packet + kBytesPerPacketHeader, kBytesPerPacketData);

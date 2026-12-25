@@ -13,6 +13,11 @@ frame_cap = "Off"
 # asked again. A name written here wins over both.
 player_name = ""
 
+# The picture beside your name: to use your own, put a profile.png or profile.jpg next to the NRO (at most 4096 x 4096;
+# one that is not square is cut to its centre). Without one, the icon of the console's first user. 1-7: the next
+# users, -1: no picture.
+gamer_picture_user = 0
+
 # Motion blur: false keeps the game's own rule, which draws it only when the game thinks it has time to spare (on the
 # Switch it then shows only now and then, at 60 fps). true draws it whenever it is on in the game's options
 # (about 3 ms a frame: ~50 fps in fights).
@@ -37,6 +42,10 @@ input_xbox_layout = false
 input_joycon_sideways = true
 # With it, a single Joy-Con's stick is turned for the sideways grip.
 input_joycon_sideways_stick = true
+
+# New versions: when the game reaches its menus it asks GitHub for a newer release and, if there is one, shows a
+# notice and a row in the game menu. Nothing is downloaded until you choose Update. false = never ask.
+tekken_update_check = true
 
 # Button mapping for each player: the Switch buttons that press each Xbox button. Empty = default.
 # Buttons: A B X Y L R ZL ZR PLUS MINUS LSTICK RSTICK UP DOWN LEFT RIGHT SL SR NONE. Example: a = "B, ZR"
@@ -76,3 +85,6 @@ up = ""
 down = ""
 left = ""
 right = ""
+
+# The updater finds this text inside a new NRO by its first line and the line below; keep both, and keep it last.
+# tekken6.toml: end of the default

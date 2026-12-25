@@ -509,8 +509,10 @@ T GuestToHostFunction(const TFunction& func, TArgs&&... argv) {
 
   _translate_args_to_guest(newCtx, base, args);
 
-  if constexpr (std::is_function_v<TFunction>) {
-    func(newCtx, base);
+  // Port 788 (pgr3-nx): a PPCFunc pointer, a game function's name or a function itself: through the gate that sets x27 on the Switch
+  // (rex/ppc/fixed_ctx.h). It was called as it stood: InsertCallback's callbacks (gpu/guest/callbacks.cpp) entered the game without its registers.
+  if constexpr (std::is_convertible_v<const TFunction&, PPCFunc*>) {
+    CallGuest(func, newCtx, base);
   } else if constexpr (std::is_integral_v<TFunction>) {
     (void)func;
   } else {

@@ -12,6 +12,7 @@ says otherwise. A new port's differ wherever they name the game: its manifest, i
 | --- | --- |
 | Start a new port from the base | [porting-a-360-game-prompt.md](porting-a-360-game-prompt.md), the order of work and its rules as a prompt for a new session, then [building.md](building.md) |
 | Move an existing port onto the base | [rebasing-a-port-prompt.md](rebasing-a-port-prompt.md): a full rebase on the base's tree, grafting only what the game needs from the original project, as a prompt for a new session |
+| Bring a port up to the base's newest commit | [syncing-a-port-prompt.md](syncing-a-port-prompt.md): every base commit since the port's last sync, what the new commits and prompt steps ask of it, the checks, the record (the other two prompts set a timer to run it every 2 days) |
 | Build the base | [building.md](building.md): the game files, code generation, the shaders, the Switch builds, PGO, the installer, tests |
 | See what the base changed from katamari-nx 1.0.1 | [changelog.md](changelog.md), a line per port, then the port's full row in [ultimate-fixes.md](ultimate-fixes.md) |
 | Find out why a switch is off, or turn one on for a game | [off-by-default.md](off-by-default.md) |

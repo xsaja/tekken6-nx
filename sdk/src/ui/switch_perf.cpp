@@ -40,6 +40,7 @@
  */
 
 #include <rex/sys_counters.h>  // game-code batch 4, idea 260
+#include <rex/perf/report_interval.h>  // port 792
 #include <algorithm>
 #include <atomic>
 #include <cinttypes>
@@ -806,8 +807,14 @@ void AddressCensus(FILE* f, const std::vector<Sample>& samples, const std::vecto
   }
 }
 
+// Port 792 (pgr3-nx's finding): the interval from the last read of the ticks and counters, not from the end of the
+// last report (rex/perf/report_interval.h); the key switch_profile_exact_interval = false gives the old figure.
+rex::perf::ReportInterval g_report_interval;
+bool g_report_exact_interval = true;
+
 void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
             const char* mode) {
+  elapsed_ticks = g_report_interval.Take(elapsed_ticks, armGetSystemTick(), g_report_exact_interval);
   const double seconds = double(elapsed_ticks) / double(tick_freq);
 
   u64 counters_now[kCounterCount];
@@ -943,29 +950,31 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
   {
     static bool started = false;
     static bool has_clkrst = false;
-    static ClkrstSession sessions[3]{};
     static u64 cores_mask = 0;
     if (!started) {
       started = true;
       if (R_FAILED(svcGetInfo(&cores_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0))) {
         cores_mask = 0;
       }
-      if (R_SUCCEEDED(clkrstInitialize())) {
-        static const PcvModuleId modules[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
-        has_clkrst = true;
-        for (unsigned i = 0; i < 3; ++i) {
-          if (R_FAILED(clkrstOpenSession(&sessions[i], modules[i], 3))) {
-            has_clkrst = false;
-          }
-        }
-      }
     }
     u32 hz[3] = {0, 0, 0};
-    if (has_clkrst) {
+    if (R_SUCCEEDED(clkrstInitialize())) {
+      static const PcvModuleId modules[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
+      has_clkrst = true;
       for (unsigned i = 0; i < 3; ++i) {
-        clkrstGetClockRate(&sessions[i], &hz[i]);
+        static ClkrstSession session{};
+        if (R_SUCCEEDED(clkrstOpenSession(&session, modules[i], 3))) {
+          clkrstGetClockRate(&session, &hz[i]);
+          clkrstCloseSession(&session);
+        }
+        else {
+          has_clkrst = false;
+          break;
+        }
       }
+      clkrstExit();
     }
+    else has_clkrst = false;
     unsigned cores = 0;
     for (unsigned i = 0; i < 64; ++i) {
       cores += unsigned((cores_mask >> i) & 1);
@@ -974,20 +983,21 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
     // 70 degrees and Erista gets there before Mariko: without this, "it is slow" cannot be told apart
     // from "it is hot". On the OLED model the board sensor reads wrong, because it sits next to the
     // charging IC.
-    static bool ts_started = false;
     static bool has_ts = false;
-    static TsSession ts_soc{}, ts_board{};
-    if (!ts_started) {
-      ts_started = true;
-      if (R_SUCCEEDED(tsInitialize())) {
-        has_ts = R_SUCCEEDED(tsOpenSession(&ts_soc, TsDeviceCode_LocationExternal)) &&
-                 R_SUCCEEDED(tsOpenSession(&ts_board, TsDeviceCode_LocationInternal));
-      }
-    }
+    static TsSession ts{};
     float degrees_soc = 0.0f, degrees_board = 0.0f;
-    if (has_ts) {
-      tsSessionGetTemperature(&ts_soc, &degrees_soc);
-      tsSessionGetTemperature(&ts_board, &degrees_board);
+    if (R_SUCCEEDED(tsInitialize())) {
+      if (R_SUCCEEDED(tsOpenSession(&ts, TsDeviceCode_LocationExternal))) {
+        tsSessionGetTemperature(&ts, &degrees_soc);
+        tsSessionClose(&ts);
+        if (R_SUCCEEDED(tsOpenSession(&ts, TsDeviceCode_LocationInternal))) {
+          tsSessionGetTemperature(&ts, &degrees_board);
+          tsSessionClose(&ts);
+          has_ts = true;
+        }
+        else has_ts = false;
+      }
+      else has_ts = false;
     }
     std::fprintf(f,
                  "     clocks: CPU %.1f MHz, GPU %.1f MHz, memory %.1f MHz%s | process cores %u "
@@ -1544,6 +1554,10 @@ void ProfilerMain(void*) {
     if (value == "true" || value == "1") sample_stacks = true;
   }
   g_stacks_active.store(sample_stacks, std::memory_order_relaxed);  // asura-nx (RexSwitchPerfStacksActive)
+  {  // port 792: the reports' interval from the last read (default), or from the end of the last report (false)
+    const std::string value = rex::cvar::GetFlagByName("switch_profile_exact_interval");
+    g_report_exact_interval = !(value == "false" || value == "0");
+  }
   {  // ssasr-nx (2026-11-27, loads batch M1): the address census (the title's cvar switch_profile_addresses)
     const std::string value = rex::cvar::GetFlagByName("switch_profile_addresses");
     g_addr_census = sample_stacks && (value == "true" || value == "1");
@@ -1562,6 +1576,10 @@ void ProfilerMain(void*) {
     const long ms = value.empty() ? 0 : std::strtol(value.c_str(), nullptr, 10);
     if (ms >= 1 && ms <= 100) sample_interval_ns = u64(ms) * 1000000ULL;
   }
+  // renut-ultimate (2026-12-14, game-code batch 6): switch_profile_stacks_thread (the title's cvar): every sample from the
+  // threads whose name starts so, for a thread whose instructions are to be told apart (a thousand a second instead of
+  // a share of them).
+  const std::string sample_thread = rex::cvar::GetFlagByName("switch_profile_stacks_thread");
 
   u64 counters_last[kCounterCount]{};
   for (unsigned i = 0; i < kCounterCount; ++i) {
@@ -1569,7 +1587,11 @@ void ProfilerMain(void*) {
   }
   // banjo-nx (2026-11-01, the public build; port 230): rex_profile.log only with logging on (log_level not "off"),
   // or with stack sampling; port 193's copy of the last one only then too.
-  g_write_reports = rex::cvar::GetFlagByName("log_level") != "off" || sample_stacks;
+  // tekken6-nx (2026-12-22, from nfsmw-nx 2.0.1, its issue 18): nor at warn and above: a report every 10 s is a write to
+  // the SD card in the middle of a fight.
+  const std::string report_level = rex::cvar::GetFlagByName("log_level");
+  g_write_reports =
+      report_level == "info" || report_level == "debug" || report_level == "trace" || sample_stacks;
   g_perf_add_on.store(g_write_reports, std::memory_order_relaxed);  // port 459
   // Port 193 (TFU-nx's): the last launch's report kept as rex_profile.prev.log, and the build stamp first.
   if (g_write_reports) {
@@ -1613,6 +1635,9 @@ void ProfilerMain(void*) {
       Slot& s = g_slots[idx];
       const u32 h = s.handle.load();
       if (!h || !s.busy) {
+        continue;
+      }
+      if (!sample_thread.empty() && std::strncmp(s.name, sample_thread.c_str(), sample_thread.size()) != 0) {
         continue;
       }
       if (R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused))) {
@@ -2103,7 +2128,22 @@ static bool AsyncPresentQueue(NWindow* nw, s32 slot, const NvMultiFence* fence) 
   return true;
 }
 
-Result __wrap_nwindowDequeueBuffer(NWindow* nw, s32* out_slot, NvMultiFence* out_fence) {
+// nfsmw-nx (2026-12-20, its issue 38): deko3d turns any failure of this call into 2359-0001 and drops the cause: it is written
+// here, with the window's state.
+static Result NoteDequeueFailure(const NWindow* nw, Result rc) {
+  if (R_FAILED(rc)) [[unlikely]] {
+    fprintf(stderr,
+            "[window] dequeue refused: 0x%x (%04u-%04u); %ux%u format %u usage 0x%x, slot held %d, configured 0x%lx, "
+            "requested 0x%lx, connected %d\n",
+            rc, 2000 + R_MODULE(rc), R_DESCRIPTION(rc), nw ? nw->width : 0, nw ? nw->height : 0, nw ? nw->format : 0,
+            nw ? nw->usage : 0, nw ? nw->cur_slot : -1, nw ? nw->slots_configured : 0, nw ? nw->slots_requested : 0,
+            nw ? int(nw->is_connected) : 0);
+    fflush(stderr);
+  }
+  return rc;
+}
+
+static Result DequeueBuffer(NWindow* nw, s32* out_slot, NvMultiFence* out_fence) {
   AsyncPresent& a = g_async;
   if (a.state.load(std::memory_order_acquire) <= 0) return __real_nwindowDequeueBuffer(nw, out_slot, out_fence);
   mutexLock(&a.mutex);
@@ -2114,12 +2154,20 @@ Result __wrap_nwindowDequeueBuffer(NWindow* nw, s32* out_slot, NvMultiFence* out
     if (R_SUCCEEDED(rc)) {
       if (out_slot) *out_slot = a.held_slot;
       if (out_fence) *out_fence = a.held_fence;
+      mutexUnlock(&a.mutex);
+      return rc;
     }
-    mutexUnlock(&a.mutex);
-    return rc;
+    // nfsmw-nx (2026-12-20, its issue 38): the dequeue made ahead failed, perhaps on a window that has been set up again
+    // since: asked again now, and the caller gets the answer of this call.
+    fprintf(stderr, "[window] the dequeue made ahead failed (0x%x): asked again\n", rc);
+    fflush(stderr);
   }
   mutexUnlock(&a.mutex);
   return __real_nwindowDequeueBuffer(nw, out_slot, out_fence);
+}
+
+Result __wrap_nwindowDequeueBuffer(NWindow* nw, s32* out_slot, NvMultiFence* out_fence) {
+  return NoteDequeueFailure(nw, DequeueBuffer(nw, out_slot, out_fence));
 }
 
 void RexSwitchPerfPresentQuiesce(NWindow* nw) {
@@ -2308,6 +2356,41 @@ void RexSwitchPerfSetThreadName(u32 handle, const char* name) {
       return;
     }
   }
+}
+
+/*
+ * Port 935 (mua2-nx d16a208d, 2026-12-14, the second quit-to-main-menu crash; Atmosphere's report 01797272591: an Instruction Abort at
+ * renut + 0x0 of the reloaded NRO, 25 threads alive): port 205's relaunch paused the guest threads only, and the host's
+ * (renderer, audio, log writer, workers, this profiler) ran on while hbloader unmapped the NRO and mapped it again.
+ * Every thread created through threadCreate is in g_slots (the main thread too), plus this profiler's own: each one
+ * but the caller is paused. No lock is taken and nothing allocated (a paused thread may hold the allocator's lock).
+ * Returns how many were paused.
+ */
+unsigned int RexSwitchPauseOtherThreads(void) {
+  const Handle self = threadGetCurHandle();
+  unsigned int paused = 0;
+  const auto pause = [&](Handle h) {
+    if (h && h != self && R_SUCCEEDED(svcSetThreadActivity(h, ThreadActivity_Paused))) ++paused;
+  };
+  pause(g_thread.handle);
+  for (auto& s : g_slots) pause(s.handle.load(std::memory_order_relaxed));
+  return paused;
+}
+
+// tekken6-nx (2026-12-22, from nfsmw-nx 2.0.0): the threads of g_slots, for the performance panels
+// (app/src/tekken6_perf_threads.cpp). Copies handles and names and nothing else.
+size_t RexSwitchPerfListThreads(u32* handles, char (*names)[32], size_t max) {
+  size_t n = 0;
+  for (size_t i = 0; i < kMaxThreads && n < max; ++i) {
+    const u32 h = g_slots[i].handle.load();
+    if (h) {
+      handles[n] = h;
+      std::memcpy(names[n], g_slots[i].name, sizeof(g_slots[i].name));
+      names[n][31] = 0;
+      ++n;
+    }
+  }
+  return n;
 }
 
 }  // extern "C"

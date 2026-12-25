@@ -77,10 +77,11 @@ enum : uint32_t {
   kN8241DA20,
   kN8241CBC0,
   // Room for more (their addresses 0 below).
-  kPgr3Spare0,
-  kPgr3Spare1,
-  kPgr3Spare2,
-  kPgr3Spare3,
+  // 2026-12-14, from the base's natives library (natives/, tools/natives_find.py): pgr3_hand_library.h.
+  kN823C9DB0,
+  kN823C9EF8,
+  kN82478CF0,
+  kN8247E910,
   kPgr3Spare4,
   kPgr3Spare5,
   kPgr3Spare6,
@@ -100,6 +101,7 @@ inline constexpr uint32_t kPgr3Address[kPgr3End - kPgr3First] = {
     0x8233F800, 0x8233FA18, 0x824F7F48, 0x821E2818, 0x8219FA18, 0x8225FA20, 0x8225F8A8, 0x8225E2B8, 0x8225E058,
     0x82263078, 0x822797B0, 0x82278588, 0x823A2B10, 0x8238B378, 0x823B5C68, 0x8239E4D0, 0x8241AC98, 0x8241B728,
     0x8242D818, 0x8241DA20, 0x8241CBC0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    0x823C9DB0, 0x823C9EF8, 0x82478CF0, 0x8247E910,
+    0, 0, 0, 0, 0, 0};
 
 }  // namespace banjo::hand

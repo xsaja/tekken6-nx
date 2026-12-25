@@ -131,9 +131,16 @@ known = {
     os.path.normpath('app/src/cpu/banjo_hot_card_runs.h'),
     os.path.normpath('app/src/cpu/banjo_hot_common.h'),
     os.path.normpath('sdk/include/rex/system/xmemory.h'),
+    os.path.normpath('app/src/cpu/tekken_card_mark.h'),
 }
+# tekken6-nx (2026-12-25): the hand natives' mark; they zeroed the card alone (base[ea >> 12] = 0, a form the search
+# below did not know), so on the Switch a page they wrote could read as unwritten.
+t = read('app/src/cpu/tekken_card_mark.h')
+check('*card = 0;' in t and t.index('*card = 0;') < t.rindex('MarkCardGroupsAfterCards('),
+      'tekken_card_mark.h: MarkCard zeroes the group after the card')
 writer = re.compile(r'(?:\*\s*card\s*=\s*0\b|\bcards\s*\[[^\]]+\]\s*=\s*0\b|g_store_cards\s*\[[^\]]+\]\s*=\s*0\b|'
-                    r'\(base\s*\+\s*[^;]*>>\s*12\)\)\s*=\s*0\b|memset\([^;]*(?:g_store_cards|cards)\b)')
+                    r'\(base\s*\+\s*[^;]*>>\s*12\)\)\s*=\s*0\b|'
+                    r'\bbase_?\s*\[[^\]]*>>\s*12\s*\]\s*=\s*0\b|memset\([^;]*(?:g_store_cards|cards)\b)')
 others = []
 for top in ('app/src', 'sdk/src', 'sdk/include'):
     for dirpath, _, names in os.walk(os.path.join(ROOT, top)):

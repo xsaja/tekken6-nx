@@ -20,6 +20,7 @@
 #include <fmt/format.h>
 
 #include <rex/codegen/config.h>
+#include <rex/codegen/switch_selector.h>
 #include <rex/logging.h>
 
 #include "codegen_logging.h"
@@ -147,6 +148,8 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
   MergeBool(cfg.vcmpbfpCr6Exact, toml["vcmpbfp_cr6_exact"].value_or(false), hasBool("vcmpbfp_cr6_exact"),
             "vcmpbfp_cr6_exact");
   MergeBool(cfg.vupkd3dExact, toml["vupkd3d_exact"].value_or(false), hasBool("vupkd3d_exact"), "vupkd3d_exact");
+  MergeBool(cfg.vupkd3dPacked64Exact, toml["vupkd3d_packed64_exact"].value_or(true),
+            hasBool("vupkd3d_packed64_exact"), "vupkd3d_packed64_exact");  // pgr3-nx (2026-12-02)
   MergeBool(cfg.fpscrMovesExact, toml["fpscr_moves_exact"].value_or(false), hasBool("fpscr_moves_exact"),
             "fpscr_moves_exact");
   MergeBool(cfg.extraInstructions, toml["extra_instructions"].value_or(false), hasBool("extra_instructions"),
@@ -335,7 +338,7 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
 
       auto address_opt = (*table)["address"].value<uint32_t>();
       auto register_opt = (*table)["register"].value<uint32_t>();
-      auto selector_mask_opt = (*table)["selector_mask"].value<uint32_t>();  // tekken6-nx
+      auto selector_mask_opt = (*table)["selector_mask"].value<int64_t>();  // port 802 (tekken6-nx)
       auto labels_array = (*table)["labels"].as_array();
 
       if (!address_opt) {
@@ -366,7 +369,11 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
       jt.bctrAddress = *address_opt;
       jt.tableAddress = 0;
       jt.indexRegister = static_cast<uint8_t>(*register_opt);
-      jt.selectorMask = selector_mask_opt.value_or(0xFFFFFFFF);
+      if (!SelectorMaskIsValid(selector_mask_opt)) {
+        REXCODEGEN_WARN("[[switch_tables]] 0x{:08X} ({}): selector_mask {} is not a mask of 1 to 32 bits; ignored", *address_opt,
+                        filePath, *selector_mask_opt);
+      }
+      jt.selectorMask = SelectorMaskOf(selector_mask_opt);
 
       for (auto& label : *labels_array) {
         if (auto label_val = label.value<int64_t>()) {

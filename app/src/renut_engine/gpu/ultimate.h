@@ -49,6 +49,7 @@ bool VertexHalvesOnePassOn();  // renut_vertex_halves_one_pass (pgr4-nx, A/B 487
 bool EdramClearOverlapOn();  // vivapinata_edram_clear_overlap (vivapinata-nx)
 bool DepthCoversColourOn();  // rr6_depth_covers_colour (rr6-nx)
 bool MissingInputW1On();  // keflings_renut_missing_input_w1 (keflings-nx)
+bool Deko3DZeroStreamSlotOn();  // ncaa14_deko3d_zero_stream_slot (port 899; ncaa14-nx, 2026-12-09)
 RENUT_SWITCH_HOT(LoopConstantsOn, ::banjo::renut_gpu::kDsLoopConstantsOn)  // pgr4-nx (2026-12-09, the inlining pass)
 //  // halo3_renut_loop_constants (halo3-nx)
 RENUT_SWITCH_HOT(UserClipPlaneOn, ::banjo::renut_gpu::kDsUserClipPlane)  // pgr4-nx (2026-12-09)
@@ -66,6 +67,8 @@ bool TextureIntExactOn(); // renut_texture_int_exact (port 569)
 bool TargetBiasRgbOn();  // blur_renut_target_bias_rgb (blur-nx, 2026-11-17): the bias on the colour too
 bool Fixed16FloatOn();  // sasrt_renut_fixed16_float (sasrt-nx)
 bool Fixed16ClampOn();  // sasrt_renut_fixed16_clamp (sasrt-nx)
+bool Fixed16Fp32On();   // mua2_fixed16_fp32 (mua2-nx, port 938): those targets as FP32
+bool Fixed16SnormOn();  // mua2_fixed16_snorm (mua2-nx, port 939): two-channel ones as SNORM16 holding the value / 32
 extern bool g_depth_restore_on;
 extern bool g_ultimate_latched;  // port 411: a plain flag, as banjo_renut_tuning.h Latch()'s ready (no LDARB a call)
 [[gnu::cold, gnu::noinline]] void LatchUltimate();

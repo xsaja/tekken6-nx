@@ -747,6 +747,7 @@ X_RESULT ContentManager::ReadContentHeaderFile(const std::string_view file_name,
 
 X_RESULT ContentManager::CreateContent(const std::string_view root_name, uint64_t xuid,
                                        const XCONTENT_AGGREGATE_DATA& data) {
+  std::lock_guard<std::recursive_mutex> saves_lock(saves_mutex_);  // tekken6-nx (2026-12-22)
   {
     auto global_lock = global_critical_region_.Acquire();
     if (open_packages_.count(string::string_key_case(root_name))) {
@@ -792,6 +793,7 @@ X_RESULT ContentManager::CreateContent(const std::string_view root_name, uint64_
 X_RESULT ContentManager::OpenContent(const std::string_view root_name, uint64_t xuid,
                                      const XCONTENT_AGGREGATE_DATA& data,
                                      uint32_t& content_license) {
+  std::lock_guard<std::recursive_mutex> saves_lock(saves_mutex_);  // tekken6-nx (2026-12-22)
   {
     auto global_lock = global_critical_region_.Acquire();
     if (open_packages_.count(string::string_key_case(root_name))) {
@@ -933,6 +935,7 @@ X_RESULT ContentManager::SetContentThumbnail(uint64_t xuid, const XCONTENT_AGGRE
 }
 
 X_RESULT ContentManager::DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
+  std::lock_guard<std::recursive_mutex> saves_lock(saves_mutex_);  // tekken6-nx (2026-12-22)
   auto global_lock = global_critical_region_.Acquire();
 
   if (IsContentOpen(data)) {
@@ -978,6 +981,7 @@ bool ContentManager::IsPackagePathOpen(const std::filesystem::path& package_path
 }
 
 void ContentManager::PutBackInterrupted(const std::filesystem::path& package_path) {
+  std::lock_guard<std::recursive_mutex> saves_lock(saves_mutex_);  // tekken6-nx (2026-12-22)
   if (!AtomicRewriteOn()) return;  // renut-ultimate: blur_content_atomic_rewrite off, as before
   const std::filesystem::path aside = ResolveSetAsidePath(package_path);
   std::error_code ec;
@@ -1009,6 +1013,7 @@ void ContentManager::PutBackInterruptedUnder(const std::filesystem::path& packag
 }
 
 X_RESULT ContentManager::SetAsideContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
+  std::lock_guard<std::recursive_mutex> saves_lock(saves_mutex_);  // tekken6-nx (2026-12-22)
   if (!AtomicRewriteOn()) return DeleteContent(xuid, data);  // renut-ultimate: the key off, as before
   const std::filesystem::path path = ResolvePackagePath(xuid, data);
   PutBackInterrupted(path);  // an older unfinished write first: the whole save it set aside is the one to keep
@@ -1034,6 +1039,16 @@ X_RESULT ContentManager::SetAsideContent(uint64_t xuid, const XCONTENT_AGGREGATE
   return X_ERROR_SUCCESS;
 }
 
+// tekken6-nx (2026-12-22): a saved game is open, or set aside while the game writes it again.
+bool ContentManager::SavedGameBusy() {
+  auto global_lock = global_critical_region_.Acquire();
+  if (!rewriting_.empty()) return true;
+  for (const auto& [root, package] : open_packages_) {
+    if (package && package->GetPackageContentData().content_type == XContentType::kSavedGame) return true;
+  }
+  return false;
+}
+
 X_RESULT ContentManager::UnmountContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
   ContentPackage* package = nullptr;
   {
@@ -1050,6 +1065,7 @@ X_RESULT ContentManager::UnmountContent(uint64_t xuid, const XCONTENT_AGGREGATE_
 
 X_RESULT ContentManager::UnmountAndDeleteContent(uint64_t xuid,
                                                  const XCONTENT_AGGREGATE_DATA& data) {
+  std::lock_guard<std::recursive_mutex> saves_lock(saves_mutex_);  // tekken6-nx (2026-12-22)
   // Unmount phase: tolerant of not-mounted state
   ContentPackage* package = nullptr;
   {

@@ -33,7 +33,10 @@ import subprocess
 import sys
 import time
 
-TOOL = 'C:/devkitPro/devkitA64/bin/aarch64-none-elf-gcov-tool.exe'
+# Port 956 (hydro-thunder-nx 92606f50): the same tool on a Linux host, from $DEVKITPRO (devkitPro's own default /opt/devkitpro).
+TOOL = ('C:/devkitPro/devkitA64/bin/aarch64-none-elf-gcov-tool.exe'
+        if os.name == 'nt' else
+        os.path.join(os.environ.get('DEVKITPRO', '/opt/devkitpro'), 'devkitA64/bin/aarch64-none-elf-gcov-tool'))
 
 
 def source_root_hash(root):

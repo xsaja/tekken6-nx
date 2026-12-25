@@ -6,6 +6,7 @@
  * scheme, which is what decides whether the game stutters or not.
  */
 
+#include <rex/switch_forwarder_rule.h>  // port 805
 #include <rex/platform.h>
 
 #if REX_PLATFORM_SWITCH
@@ -813,16 +814,19 @@ static int ForwarderNpdm(bool four_cores) {
   }
   u64 program = 0;
   const bool have_program = R_SUCCEEDED(svcGetInfo(&program, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0));
-  // tekken6-nx (2026-11-27, for the release): "auto" takes whatever forwarder launched the game, so every player's
+  // Port 805 (tekken6-nx, 2026-11-27, for the release): "auto" takes whatever forwarder launched the game, so every player's
   // forwarder gets the four cores without knowing its id. A forwarder is any id outside the 01xx... range of the
   // system's and the retail games' programs: under title takeover (a game's id) nothing is written, as before.
-  const bool automatic = want_text == "auto";
-  const u64 want = automatic ? (have_program && program != 0 && (program >> 56) != 0x01 ? program : 0)
-                             : std::strtoull(want_text.c_str(), nullptr, 16);
+  const bool automatic = rex::switchrt::IsAutoSetting(want_text);
+  u64 want = automatic ? rex::switchrt::AutomaticForwarderTarget(have_program ? program : 0)
+                       : std::strtoull(want_text.c_str(), nullptr, 16);
   // renut-nx (2026-11-01, the public build): also a forwarder Sphaira made for this NRO (SphairaForwarderOfThisNro):
   // its id depends on the NRO's path, so a forwarder of the NRO in another folder works as well.
-  if (!have_program || (want == 0 && !automatic) ||
-      (program != want && !SphairaForwarderOfThisNro(program))) {
+  // Port 805: "auto" with an id that cannot be a forwarder (a retail title's, or 0) writes nothing; a Sphaira forwarder of
+  // this NRO is taken as with a fixed id.
+  const bool sphaira = have_program && program != 0 && (automatic || program != want) && SphairaForwarderOfThisNro(program);
+  if (automatic && sphaira) want = program;  // its 01... id is a forwarder's too
+  if (!have_program || want == 0 || (program != want && !sphaira)) {
     char text[160];
     std::snprintf(text, sizeof(text), "not written: running as %016llX, not the forwarder %016llX",
                   (unsigned long long)program, (unsigned long long)want);

@@ -1833,7 +1833,8 @@ bool build_vupkd3d128(BuilderContext& ctx) {
     {
       auto vSrc = ctx.v(ctx.insn.operands[1]);
       auto vDst = ctx.v(ctx.insn.operands[0]);
-      if (ctx.config().vupkd3dExact) {
+      // pgr3-nx (2026-12-02): vupkd3d_packed64_exact takes this form for type 6 alone (config.h).
+      if (ctx.config().vupkd3dExact || ctx.config().vupkd3dPacked64Exact) {
         // renut-ultimate (2026-11-16, port 144; tw2de_nx's, from nx-mod/rexglue-sdk-nx, as Xenia's x64
         // EmitULONG_4202020; codegen option vupkd3d_exact): w(4):z(20):y(20):x(20) in the guest's low doubleword
         // (guest words 2:3, host u64[0]; the form below read u64[1], the high one). x, y, z are signed 20-bit fields

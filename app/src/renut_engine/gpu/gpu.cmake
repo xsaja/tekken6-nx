@@ -339,7 +339,7 @@ function(renut_gpu_setup TARGET)
     # pgr4-nx (2026-12-11, SMAA cheaper at the same quality): on the deko3d back end these read the push's textures as
     # BOUND ones (render/bound_textures.h: every draw of them binds the push's slots, render/smaa.cpp's Draw and
     # render/fxaa.cpp): uam's short texture forms, 15-18 % fewer instructions, the same samples.
-    set(RENUT_DEKO3D_BOUND_HOST_SHADERS smaa_edge_ps smaa_edge_quad_ps smaa_weights_ps smaa_weights_high_ps smaa_blend_ps
+    set(RENUT_DEKO3D_BOUND_HOST_SHADERS smaa_edge_ps smaa_edge_quad_ps smaa_edge_quad_rows_ps smaa_weights_ps smaa_weights_high_ps smaa_blend_ps
         fxaa_ps fxaa_inplace_ps fxaa_upscale_ps smaa_upscale_ps fxaa_mark_ps)
     # banjo-nx (2026-10-21, banjo_renut_smaa): SMAA 1x (render/smaa.cpp; app/thirdparty/smaa, MIT).
     renut_host_shader(${TARGET} smaa_vs vs_6_0)
@@ -349,10 +349,17 @@ function(renut_gpu_setup TARGET)
     renut_host_shader(${TARGET} smaa_blend_ps ps_6_0)
     renut_host_shader(${TARGET} smaa_edge_ref_ps ps_6_0)
     renut_host_shader(${TARGET} smaa_edge_quad_ps ps_6_0)  # sasrt-nx (2026-12-03, sasrt_gpu_smaa_quad_edges)
+    renut_host_shader(${TARGET} smaa_edge_quad_rows_ps ps_6_0)  # pgr3-nx (2026-12-15, pgr3_gpu_smaa_quad_rows)
     renut_host_shader(${TARGET} smaa_edge_quad_verify_ps ps_6_0)  # sasrt-nx (2026-12-03, its diagnostic)
     # banjo-nx (2026-10-21, internal resolution): the 3D image scaled to the display's resolution (render/ui_scale.cpp).
     renut_host_shader(${TARGET} ui_upscale_ps ps_6_0)
     renut_host_shader(${TARGET} ui_upscale_bicubic_ps ps_6_0)
+    # the user (2026-12-18): MAKO Scaler (banjo_renut_upscale_filter 6; github.com/eugeniosegala/MAKO, GPL-3.0-or-later)
+    renut_host_shader(${TARGET} ui_upscale_mako_ps ps_6_0)
+    # (the user, 2026-12-18: its fast form, renut_mako_fast; on deko3d shaders/host/ui_upscale_mako_fast_ps.deko3d.glsl)
+    renut_host_shader(${TARGET} ui_upscale_mako_fast_ps ps_6_0)
+    # (its FP16 sum, renut_mako_fp16: on deko3d shaders/host/ui_upscale_mako_fp16_ps.deko3d.glsl, uam patch 19's TEXS.F16)
+    renut_host_shader(${TARGET} ui_upscale_mako_fp16_ps ps_6_0 ui_upscale_mako_fast_ps.hlsl)
     renut_host_shader(${TARGET} fxaa_upscale_ps ps_6_0)  # pgr4-nx (2026-12-11, renut_fxaa_fused)
     renut_host_shader(${TARGET} smaa_upscale_ps ps_6_0)  # pgr4-nx (2026-12-11, renut_smaa_fused)
     # pgr4-nx (2026-12-11): FXAA (render/fxaa.cpp; fxaa.hlsli, two forms) and FSR 1's two passes (render/ui_scale.cpp,

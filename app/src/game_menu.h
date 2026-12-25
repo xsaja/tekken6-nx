@@ -23,7 +23,12 @@
 #include <string>
 #include <vector>
 
+#include <atomic>
+
+#include <imgui.h>
 #include <rex/ui/imgui_dialog.h>
+
+#include "tekken6_save_backup.h"  // tekken6-nx (2026-12-22): the save backups' rows
 
 struct ImFont;
 struct ImFontAtlas;
@@ -56,6 +61,8 @@ class GameMenuDialog : public rex::ui::ImGuiDialog {
   // The F8 bind (the UI thread): opens the menu, or closes it when open.
   void Toggle();
   bool WantsFrame() const override { return state_ != State::kClosed; }
+  // tekken6-nx (2026-12-22): the menu's language row, for the updater's window (tekken6_update.h).
+  int LanguageRow() const { return UiLanguage(); }
 
   // One choice of a setting: its text, its value as the key takes it (SetFlagByName) and as the file writes it.
   struct Choice {
@@ -90,6 +97,8 @@ class GameMenuDialog : public rex::ui::ImGuiDialog {
   bool AnyButtonDown() const;
   int UiLanguage() const;  // the game's language's row in game_menu_text.h
   void Relabel();          // the rows' texts again in the menu's language
+  void UpdateSaveRows();   // tekken6-nx (2026-12-22): the save backups' rows' texts
+  void PressSaveRow(const std::string& key, int step);
   rex::system::AchievementManager* Achievements() const;
   int RowCount() const;
 
@@ -112,6 +121,12 @@ class GameMenuDialog : public rex::ui::ImGuiDialog {
   std::vector<Setting> settings_;
   std::vector<Setting> controls_[4];
   bool loaded_ = false;
+  // tekken6-nx (2026-12-22): the save backups' rows.
+  std::vector<tekken6::saves::Backup> saves_;
+  int save_pick_ = 0;
+  int save_note_ = -1;        // the last action's answer (tekken6::saves::Text), or none
+  bool save_armed_ = false;   // Restore / Delete pressed once
+  std::string save_row_key_;  // the row those two belong to
   float row_height_ = 0.0f;
   uint32_t draws_since_open_ = 0;  // port 436: the frames drawn since Open (the log's first and 120th)
 };
@@ -130,5 +145,18 @@ const char* GameMenuText(int id);
 std::vector<GameMenuDialog::Setting> GameMenuSettingsRows(int language_row, const std::string& file);
 // The value the menu shows for a row's key now (as the row's choices' raw values are written).
 std::string GameMenuCurrentRaw(const GameMenuDialog::Setting& s);
+
+// tekken6-nx (2026-12-22, from nfsmw-nx 2.0.0): what the updater's window (tekken6_update_ui.cpp) takes from the menu:
+// its font and colours, its way to write one key of the player's file, and whether it is open.
+struct GameMenuStyle {
+  ImFont* font;
+  float font_size;
+  ImFont* small_font;
+  float small_size;
+  ImVec4 back, accent, accent_dark, text, dim;
+};
+GameMenuStyle GameMenuLook(const ImGuiIO& io);
+bool GameMenuWriteKey(const std::filesystem::path& path, const std::string& key, const std::string& toml);
+extern std::atomic<bool> g_renut_game_menu_open;
 
 }  // namespace blur

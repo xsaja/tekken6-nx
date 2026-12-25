@@ -325,6 +325,11 @@ inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
                            pgr3::Bits(pgr3::LdW(base, 0x82000F64u)), pgr3::Bits(pgr3::LdW(base, 0x8200124Cu))};
     for (uint32_t i = 0; i < pgr3::LdB(base, router + 20u); ++i) {
       const uint32_t e = pgr3::LdW(base, router + 24u) + 12u * i;
+#if defined(RENUT_PREFETCH_AHEAD)
+      // pgr3-nx (2026-12-14): the memory predictor's rule for this function (82412D2C ahead 52: the entries some passes on),
+      // which the generated copy has and this native replaces. Asks only: nothing read, no fault.
+      pgr3::Prefetch(base, e + 60u);
+#endif
       const uint32_t sc = pgr3::LdB(base, e), dc = pgr3::LdB(base, e + 1u);
       if (dc >= dst_ch) continue;
       const uint32_t dst = dst_smp + (dc << 10);

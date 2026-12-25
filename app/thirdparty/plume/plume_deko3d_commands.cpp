@@ -113,6 +113,7 @@ namespace plume {
     static constexpr uint32_t TexSizeUboSlot = 3;  // banjo-nx (2026-10-19, txq)
     static constexpr uint32_t AddressWindowSlot = 15;
     static constexpr uint32_t CommandBlockSize = 1u << 20;
+    static constexpr uint32_t CommandBlockSlack = 256;  // port 774 (Deko3DOptions::commandSlack); 60 bytes are needed
     static constexpr uint32_t TransientBlockSize = 256u << 10;
     static const DkStage GraphicsStages[3] = {DkStage_Vertex, DkStage_Geometry, DkStage_Fragment};
     // Debug builds: the first operations of each kind, logged (what the frame is made of).
@@ -156,8 +157,124 @@ namespace plume {
     }
     static bool g_cachedCommandsBad = false;
 
+    uint32_t g_deko3dAblate = 0;
+    uint64_t g_deko3dAblatePs = 0;
+    // pgr3-nx (diagnostic): 8 MB of zeros, for the vertices and indices of g_deko3dAblate's bits 8-10.
+    static DkGpuAddr ablateZeros(Deko3DDevice *device) {
+        static DkMemBlock block = [device] {
+            DkMemBlock b = device->makeBlock(8u << 20, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "diagnostic zeros");
+            if (b)
+                memset(dkMemBlockGetCpuAddr(b), 0, 8u << 20);
+            return b;
+        }();
+        return block ? dkMemBlockGetGpuAddr(block) : device->zeroAddr;
+    }
+    struct DrawCensus {
+        struct Row {
+            const void *pipeline;
+            uint32_t target, width, height, indices, kind, state;
+            std::string name;
+        };
+        static constexpr uint32_t kMax = 16384;
+        DkMemBlock block = nullptr;
+        std::vector<Row> rows;
+        int lists = 0, wait = 0;
+        char path[256] = {};
+    };
+    static DrawCensus g_census;
+    void Deko3DDrawCensus(int lists, const char *path) {
+        snprintf(g_census.path, sizeof(g_census.path), "%s", path);
+        g_census.lists = lists;
+    }
+    static constexpr DkCounter kCensusCounters[3] = {DkCounter_ClipperInputPrimitives, DkCounter_ClipperOutputPrimitives, DkCounter_SamplesPassed};
+    static void censusReport(DkCmdBuf cmd, uint32_t at) {
+        for (uint32_t k = 0; k < 3; k++)
+            dkCmdBufReportCounter(cmd, kCensusCounters[k], dkMemBlockGetGpuAddr(g_census.block) + (uint64_t(at) * 3 + k) * 16);
+    }
+    static void censusDraw(Deko3DCommandList *cl, uint32_t indices, uint32_t kind) {
+        DrawCensus &c = g_census;
+        if (c.lists <= 0 || c.rows.size() + 2 >= DrawCensus::kMax)
+            return;
+        if (!c.block)
+            c.block = cl->device->makeBlock(DrawCensus::kMax * 48, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "draw census");
+        if (!c.block)
+            return;
+        if (c.rows.empty())
+            censusReport(cl->cmd, 0);
+        const Deko3DTexture *t = nullptr;
+        uint32_t w = 0, h = 0;
+        if (cl->framebuffer) {
+            w = cl->framebuffer->getWidth();
+            h = cl->framebuffer->getHeight();
+        }
+        (void)t;
+        // The depth test (bit 0), writes (1), comparison (4-7), stencil (2), blending (3), the first target's write mask (8-11).
+        uint32_t state = 0;
+        if (const Deko3DGraphicsPipeline *p = cl->graphicsPipeline)
+            state = uint32_t(p->depthStencil.depthTestEnable) | uint32_t(p->depthStencil.depthWriteEnable) << 1 | uint32_t(p->stencilEnabled) << 2 |
+                    (p->color.blendEnableMask & 1u) << 3 | uint32_t(p->depthStencil.depthCompareOp) << 4 | (p->colorWrite.masks & 15u) << 8;
+        c.rows.push_back({cl->graphicsPipeline, 0, w, h, indices, kind, state, cl->graphicsPipeline ? cl->graphicsPipeline->name : std::string()});
+    }
+    static void censusAfter(Deko3DCommandList *cl) {
+        if (g_census.lists > 0 && g_census.block && !g_census.rows.empty() && g_census.rows.size() + 2 < DrawCensus::kMax)
+            censusReport(cl->cmd, uint32_t(g_census.rows.size()));
+    }
+    // Deko3DCheckedDraw: a ring of report pairs, each read when it comes round again (some ten frames later).
+    static constexpr uint32_t kCheckedRing = 4096;
+    static DkMemBlock g_checkedBlock = nullptr;
+    static uint32_t g_checkedAt = 0;
+    static std::atomic<uint64_t> g_checkedDraws{0}, g_checkedWrong{0};
+    void Deko3DCheckedDraws(uint64_t &checked, uint64_t &wrong) {
+        checked = g_checkedDraws.load(std::memory_order_relaxed);
+        wrong = g_checkedWrong.load(std::memory_order_relaxed);
+    }
+    static uint32_t checkedBegin(Deko3DCommandList *cl) {
+        if (!g_checkedBlock)
+            g_checkedBlock = cl->device->makeBlock(kCheckedRing * 32, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "checked draws");
+        if (!g_checkedBlock)
+            return ~0u;
+        const uint32_t at = g_checkedAt % kCheckedRing;
+        if (g_checkedAt++ >= kCheckedRing) {
+            const volatile uint64_t *v = static_cast<const volatile uint64_t *>(dkMemBlockGetCpuAddr(g_checkedBlock)) + at * 4;
+            g_checkedDraws.fetch_add(1, std::memory_order_relaxed);
+            if (v[2] != v[0])
+                g_checkedWrong.fetch_add(1, std::memory_order_relaxed);
+        }
+        dkCmdBufReportCounter(cl->cmd, DkCounter_ClipperOutputPrimitives, dkMemBlockGetGpuAddr(g_checkedBlock) + at * 32);
+        return at;
+    }
+    static void censusEndOfList() {
+        DrawCensus &c = g_census;
+        if (c.lists > 0 && !c.rows.empty() && --c.lists == 0) {
+            c.wait = 24;
+            return;
+        }
+        if (c.wait > 0 && --c.wait == 0) {
+            if (FILE *f = fopen(c.path, "w")) {
+                const volatile uint64_t *v = static_cast<const volatile uint64_t *>(dkMemBlockGetCpuAddr(c.block));
+                fprintf(f, "n,kind,width,height,indices,clip_in,clip_out,samples,state,pipeline\n");
+                for (size_t i = 0; i < c.rows.size(); i++) {
+                    const auto d = [&](int k) { return (unsigned long long)(v[((i + 1) * 3 + k) * 2] - v[(i * 3 + k) * 2]); };
+                    fprintf(f, "%zu,%u,%u,%u,%u,%llu,%llu,%llu,%x,%s\n", i, c.rows[i].kind, c.rows[i].width, c.rows[i].height, c.rows[i].indices, d(0),
+                            d(1), d(2), c.rows[i].state, c.rows[i].name.c_str());
+                }
+                fclose(f);
+            }
+            c.rows.clear();
+        }
+    }
+    static std::atomic<int> g_dumpLists{0};
+    static char g_dumpPath[256];
+    void Deko3DDumpCommands(int lists, const char *path) {
+        snprintf(g_dumpPath, sizeof(g_dumpPath), "%s", path);
+        g_dumpLists.store(lists);
+    }
+
     void Deko3DCommandList::addMemory(size_t minimum) {
-        const uint32_t want = alignUp(uint32_t(std::max<size_t>(minimum, CommandBlockSize)), DK_MEMBLOCK_ALIGNMENT);
+        // Port 774 (edge_of_time_nx, nfsmw-nx; Deko3DOptions::commandSlack): deko3d is told 256 bytes less than a block
+        // holds, for the words its vertex buffer bind writes past what it reserved.
+        const uint32_t slack = Deko3DGetOptions().commandSlack ? CommandBlockSlack : 0;
+        const uint32_t want = alignUp(uint32_t(std::max<size_t>(minimum + slack, CommandBlockSize)), DK_MEMBLOCK_ALIGNMENT);
         if (cachedList) {
             if (cachedChunk)
                 cachedWritten.push_back({cachedChunk, Deko3DCmdPos(cmd)});  // the block deko3d leaves, as written
@@ -172,7 +289,7 @@ namespace plume {
                 GetDeko3DStats().commandBytes += want;
             }
             DkMemBlock block = memoryCached[memoryCachedUsed].first;
-            dkCmdBufAddMemory(cmd, block, 0, memoryCached[memoryCachedUsed].second);
+            dkCmdBufAddMemory(cmd, block, 0, memoryCached[memoryCachedUsed].second - slack);
             memoryCachedUsed++;
             cachedChunk = static_cast<uint8_t *>(dkMemBlockGetCpuAddr(block));
             if (Deko3DCmdPos(cmd) == cachedChunk)
@@ -196,7 +313,10 @@ namespace plume {
             memory.push_back({block, want});
             GetDeko3DStats().commandBytes += want;
         }
-        dkCmdBufAddMemory(cmd, memory[memoryUsed].first, 0, memory[memoryUsed].second);
+        if (dumpChunk)  // pgr3-nx (diagnostic)
+            dumpWritten.push_back({dumpChunk, Deko3DCmdPos(cmd)});
+        dkCmdBufAddMemory(cmd, memory[memoryUsed].first, 0, memory[memoryUsed].second - slack);
+        dumpChunk = g_dumpLists.load(std::memory_order_relaxed) > 0 ? static_cast<uint8_t *>(dkMemBlockGetCpuAddr(memory[memoryUsed].first)) : nullptr;
         memoryUsed++;
     }
 
@@ -238,6 +358,8 @@ namespace plume {
         cachedList = Deko3DGetOptions().cachedCommands && !g_cachedCommandsBad;
         cachedChunk = nullptr;
         cachedWritten.clear();
+        dumpWritten.clear();
+        dumpChunk = nullptr;
         addMemory(0);
         // sasrt-nx (2026-11-08, Deko3DOptions::freshComputeConstants): InvalidateShaderCaches (0x369), Constant (bit 12).
         // sasrt-nx (2026-11-08): and the global-data cache (bit 4): the seeds read upload-ring addresses (CPU-written,
@@ -350,7 +472,24 @@ namespace plume {
         else
             resolveBoundDepth(false);
         flushBarriers();
+        uint8_t *const dumpEnd = dumpChunk ? Deko3DCmdPos(cmd) : nullptr;
         list = dkCmdBufFinishList(cmd);
+        censusEndOfList();  // pgr3-nx (diagnostic)
+        if (dumpChunk && g_dumpLists.load() > 0) {  // pgr3-nx (diagnostic)
+            g_dumpLists.fetch_sub(1);
+            dumpWritten.push_back({dumpChunk, dumpEnd});
+            if (FILE *f = fopen(g_dumpPath, "ab")) {
+                uint32_t words = 0;
+                for (const auto &[from, to] : dumpWritten)
+                    words += uint32_t(to - from) / 4;
+                fwrite(&words, 4, 1, f);
+                for (const auto &[from, to] : dumpWritten) {
+                    std::vector<uint8_t> copy(from, to);
+                    fwrite(copy.data(), 1, copy.size(), f);
+                }
+                fclose(f);
+            }
+        }
         // banjo-nx (2026-11-21, cachedCommands): every word the list wrote, to memory before any submission reads it.
         if (cachedList) {
             if (cachedChunk)
@@ -478,7 +617,7 @@ namespace plume {
             bufferBarriersCount == 0 && textureBarriersCount > 0 &&
             !(stages & (RenderBarrierStage::COPY | RenderBarrierStage::COMPUTE))) {
             const uint64_t now = g_deko3dWaitEpoch.load(std::memory_order_relaxed);
-            bool unused = true;
+            bool unused = g_deko3dBindlessWaitEpoch.load(std::memory_order_relaxed) != now;  // port 776
             for (uint32_t i = 0; i < textureBarriersCount && unused; i++) {
                 const RenderTextureLayout l = textureBarriers[i].layout;
                 const Deko3DTexture *t = static_cast<const Deko3DTexture *>(textureBarriers[i].texture);
@@ -539,7 +678,9 @@ namespace plume {
                 // drop can have lines in the cache.
                 const Deko3DTexture *t = static_cast<const Deko3DTexture *>(textureBarriers[i].texture);
                 const bool drop = !Deko3DGetOptions().trackedImageInvalidate || !t ||
-                                  t->sampledEpoch == g_deko3dTexDropEpoch.load(std::memory_order_relaxed);
+                                  t->sampledEpoch == g_deko3dTexDropEpoch.load(std::memory_order_relaxed) ||
+                                  g_deko3dBindlessDropEpoch.load(std::memory_order_relaxed) ==
+                                      g_deko3dTexDropEpoch.load(std::memory_order_relaxed);  // port 776
                 if (drop)
                     invalidate |= DkInvalidateFlags_Image;
                 else
@@ -723,6 +864,11 @@ namespace plume {
             Deko3DTraceToken("X");
         dispatchSinceIdle = true;  // sasrt-nx (2026-11-08, leanBarrierSkip)
         workSinceFragmentWait = true;  // sasrt-nx (2026-11-08, leanBarrierSkip)
+        if (computePipeline->textures) {  // port 776
+            uint32_t words[sizeof(computePush) / 4];
+            memcpy(words, computePush, sizeof(computePush));
+            noteBindless(words, computePushSize / 4, computePipeline->texturesUnknown);
+        }
         dkCmdBufDispatchCompute(cmd, x, y, z);
     }
 
@@ -795,6 +941,22 @@ namespace plume {
     std::atomic<uint64_t> g_deko3dTexDropEpoch{1};
     // sasrt-nx (2026-11-08, Deko3DOptions::trackedTargetWait): the fragment waits (or stronger) recorded so far, + 1.
     std::atomic<uint64_t> g_deko3dWaitEpoch{1};
+    std::atomic<uint64_t> g_deko3dBindlessWaitEpoch{0}, g_deko3dBindlessDropEpoch{0};  // port 776
+
+    void Deko3DCommandList::noteBindless(const uint32_t *words, uint32_t count, bool unknown) {
+        if (!Deko3DGetOptions().bindlessTracked)
+            return;
+        if (unknown || !boundImageSetObj) {
+            g_deko3dBindlessWaitEpoch.store(g_deko3dWaitEpoch.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            g_deko3dBindlessDropEpoch.store(g_deko3dTexDropEpoch.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            return;
+        }
+        // A word that is something else (a small number) marks an image that nobody sampled: a wait or a drop too many.
+        for (uint32_t k = 0; k < count; k++) {
+            if (words[k] < boundImageSetObj->imageTextures.size())
+                markSampled(words[k]);
+        }
+    }
 
     void Deko3DCommandList::markSampled(uint32_t id) {
         const Deko3DDescriptorSet *set = boundImageSetObj;
@@ -1002,7 +1164,8 @@ namespace plume {
                 while (end > first && handles[end - 1] == boundTex[st][end - 1])
                     end--;
             }
-            dkCmdBufBindTextures(cmd, GraphicsStages[st], first, handles + first, end - first);
+            if (!(g_deko3dAblate & 2u)) [[likely]]
+                dkCmdBufBindTextures(cmd, GraphicsStages[st], first, handles + first, end - first);
             memcpy(boundTex[st] + first, handles + first, (end - first) * sizeof(DkResHandle));
             boundTexCount[st] = n;
             // sasrt-nx (2026-11-08, Deko3DOptions::trackedImageInvalidate): the ones bound now are sampled in this epoch
@@ -1090,10 +1253,14 @@ namespace plume {
             dkCmdBufReplayCmds(cmd, &off, 1);
         }
         workSinceFragmentWait = true;  // sasrt-nx (2026-11-08, leanBarrierSkip)
+        if (graphicsPipeline->textures) [[unlikely]]  // port 776
+            noteBindless(pushWords, 64, graphicsPipeline->texturesUnknown);
         // sasrt-nx (2026-11-08, sasrt_gpu_export_list_topology): Deko3DSetNextPrimitive's, once
         const DkPrimitive drawPrim = nextPrimitive ? DkPrimitive(nextPrimitive - 1) : graphicsPipeline->primitive;
         nextPrimitive = 0;
+        censusDraw(this, vertexCount, 0);  // pgr3-nx (diagnostic)
         dkCmdBufDraw(cmd, drawPrim, vertexCount, instanceCount, startVertex, startInstance);
+        censusAfter(this);
         if (discard) {
             const uint32_t on = (4u << 29) | (1u << 16) | (0u << 13) | 0x0DFu;
             dkCmdBufReplayCmds(cmd, &on, 1);
@@ -1127,14 +1294,30 @@ namespace plume {
         noteUserClip();  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
         if (g_deko3dTrace)
             Deko3DTraceToken("D");
-        const bool discard = discardNextDraw;  // sasrt-nx (2026-11-08, sasrt_gpu_export_raster_discard)
+        const bool discard = discardNextDraw || (g_deko3dAblate & 0x1000u);  // sasrt-nx (2026-11-08, sasrt_gpu_export_raster_discard)
         discardNextDraw = false;
         if (discard) {
             const uint32_t off = (4u << 29) | (0u << 16) | (0u << 13) | 0x0DFu;
             dkCmdBufReplayCmds(cmd, &off, 1);
         }
         workSinceFragmentWait = true;  // sasrt-nx (2026-11-08, leanBarrierSkip)
-        dkCmdBufDrawIndexed(cmd, prim, indexCount, instanceCount, startIndex, baseVertex, startInstance);
+        if (graphicsPipeline->textures) [[unlikely]]  // port 776
+            noteBindless(pushWords, 64, graphicsPipeline->texturesUnknown);
+        if (g_deko3dAblate & 0x10000u) [[unlikely]]  // pgr3-nx (diagnostic): one triangle a draw, whichever path recorded it
+            indexCount = std::min(indexCount, 3u);
+        uint32_t checked = ~0u;
+        if (startInstance == Deko3DCheckedDraw) [[unlikely]] {  // pgr3-nx (pgr3_diag_view_cull)
+            startInstance = 0;
+            checked = checkedBegin(this);
+        }
+        censusDraw(this, indexCount, 1);  // pgr3-nx (diagnostic)
+        if (!(g_deko3dAblate & 16u)) [[likely]]
+            dkCmdBufDrawIndexed(cmd, prim, indexCount, instanceCount, (g_deko3dAblate & 0x300u) ? 0u : startIndex, baseVertex, startInstance);
+        censusAfter(this);
+        if (checked != ~0u) [[unlikely]]
+            dkCmdBufReportCounter(cmd, DkCounter_ClipperOutputPrimitives, dkMemBlockGetGpuAddr(g_checkedBlock) + checked * 32 + 16);
+        if (g_deko3dAblate & 0x8000u) [[unlikely]]
+            dkCmdBufDrawIndexed(cmd, prim, indexCount, instanceCount, startIndex, baseVertex, startInstance);
         if (discard) {
             const uint32_t on = (4u << 29) | (1u << 16) | (0u << 13) | 0x0DFu;
             dkCmdBufReplayCmds(cmd, &on, 1);
@@ -1185,7 +1368,14 @@ namespace plume {
         // banjo-nx (2026-10-28, per-draw night): only the stages that differ (deko3d binds each stage on its own: its
         // program, its compiler constant buffer, the fragment stage's state; a stage in the mask without a shader is
         // disabled). The list's first bind binds them all with the whole graphics mask, as every bind did before.
-        const DkShader *const want[3] = {p->stageShaders[0], p->stageShaders[1], p->stageShaders[2]};
+        // pgr3-nx (diagnostic): the vertex shader before kept where neither it nor this one reads memory by address
+        static const DkShader *keptVs = nullptr;
+        const bool noMemory = !p->ssboMask[0] && !p->stageShaders[1] && p->attribCount;
+        const DkShader *const wantVs = (g_deko3dAblate & 0x4000u) && noMemory && keptVs && boundShaders[0] == keptVs ? keptVs : p->stageShaders[0];
+        keptVs = noMemory ? wantVs : nullptr;
+        const DkShader *const want[3] = {wantVs, p->stageShaders[1],
+                                         (g_deko3dAblate & 0x40u) && boundShaders[0] != kDeko3DShadersUnknown && boundShaders[2] && p->stageShaders[2]
+                                             ? boundShaders[2] : p->stageShaders[2]};
         if (want[0] != boundShaders[0] || want[1] != boundShaders[1] || want[2] != boundShaders[2]) {
             if (boundShaders[0] == kDeko3DShadersUnknown) {
                 dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, p->shaders, p->shaderCount);
@@ -1201,6 +1391,8 @@ namespace plume {
                     }
                 }
                 dkCmdBufBindShaders(cmd, mask, list, count);
+                if (g_deko3dAblate & 8u) [[unlikely]]
+                    dkCmdBufBindShaders(cmd, mask, list, count);
             }
             boundShaders[0] = want[0];
             boundShaders[1] = want[1];
@@ -1296,7 +1488,13 @@ namespace plume {
 
     void Deko3DCommandList::bindVertexInput(const Deko3DGraphicsPipeline *p, const DkShader *vs) {
         static_assert(offsetof(Deko3DShaderVariant, shader) == 0, "a pipeline's DkShader * is its variant's address");
-        const uint32_t used = vs ? reinterpret_cast<const Deko3DShaderVariant *>(vs)->vsInputs : ~0u;
+        uint32_t used = vs ? reinterpret_cast<const Deko3DShaderVariant *>(vs)->vsInputs : ~0u;
+        if (g_deko3dAblate & 0x2000u) [[unlikely]] {  // pgr3-nx (diagnostic): the first two attributes fetched, the others constants
+            uint32_t keep = 0;
+            for (uint32_t m = p->fetchedAttribs & used, n = 0; m && n < 2; m &= m - 1, ++n)
+                keep |= m & -m;
+            used = keep;
+        }
         const uint32_t drop = p->fetchedAttribs & ~used;
         // The group's hash with the dropped attributes in it (0 dropped: the pipeline's own, as changed(8) has it).
         const uint64_t h = drop ? p->groupHash[8] ^ ((uint64_t(drop) + 1) * 0x9E3779B97F4A7C15ull) : p->groupHash[8];
@@ -1494,6 +1692,8 @@ namespace plume {
         const uint32_t at = r.offset + offset;
         if (at + size > Deko3DDevice::PushSize)
             return;
+        if ((at & 3u) == 0)  // port 776: what the renderer's own passes take their images from
+            memcpy(reinterpret_cast<uint8_t *>(pushWords) + at, data, size);
         // Pipelined: draws before this one keep the old values (deko3d's push constants).
         dkCmdBufPushConstants(cmd, device->pushAddr, Deko3DDevice::PushSize, at, alignUp(size, 4), data);
     }
@@ -1530,7 +1730,8 @@ namespace plume {
         indexFormat = view->format == RenderFormat::R32_UINT ? DkIdxFormat_Uint32 : view->format == RenderFormat::R8_UINT ? DkIdxFormat_Uint8 : DkIdxFormat_Uint16;
         const DkGpuAddr addr = b->gpu + view->buffer.offset;
         if (addr != indexAddress || indexFormat != boundIndexFormat) {
-            dkCmdBufBindIdxBuffer(cmd, indexFormat, addr);
+            if (!(g_deko3dAblate & 4u)) [[likely]]
+                dkCmdBufBindIdxBuffer(cmd, indexFormat, (g_deko3dAblate & 0x300u) ? ablateZeros(device) : addr);
             indexAddress = addr;
             boundIndexFormat = indexFormat;
         }
@@ -1587,7 +1788,12 @@ namespace plume {
                 boundVtxValid |= 1u << s;
                 ++n;
             }
-            dkCmdBufBindVtxBuffers(cmd, slot, extents + i, n);
+            if (g_deko3dAblate & 0x500u) [[unlikely]] {  // pgr3-nx (diagnostic): every stream from one small buffer of zeros
+                for (uint32_t k = 0; k < n; k++)
+                    extents[i + k] = DkBufExtents{ablateZeros(device), 65536};
+            }
+            if (!(g_deko3dAblate & 4u)) [[likely]]
+                dkCmdBufBindVtxBuffers(cmd, slot, extents + i, n);
             i += n;
         }
         if (checked && graphicsPipeline && graphicsPipeline->vtxBufferCount)  // asura-nx
@@ -1814,7 +2020,11 @@ namespace plume {
                 bumpStat(GetDeko3DStats().diagClears);  // sasrt-nx (2026-11-08): the census
             if (g_deko3dTrace)
                 Deko3DTraceToken("Cd");
-            dkCmdBufClearDepthStencil(cmd, clearDepth, depthValue, clearStencil ? 0xFF : 0, uint8_t(stencilValue));
+            // pgr3-nx (diagnostic, A/B 452): the scene's depth kept from the frame before: what hidden pixels cost, in a parked scene.
+            if ((g_deko3dAblate & 0x20000u) && framebuffer && framebuffer->getWidth() == 1229) [[unlikely]]
+                clearDepth = false;
+            if (clearDepth || clearStencil) [[likely]]
+                dkCmdBufClearDepthStencil(cmd, clearDepth, depthValue, clearStencil ? 0xFF : 0, uint8_t(stencilValue));
         }
         else {
             for (uint32_t i = 0; i < rectsCount; i++) {
@@ -1827,7 +2037,10 @@ namespace plume {
                     bumpStat(GetDeko3DStats().diagClears);  // sasrt-nx (2026-11-08): the census
                 if (g_deko3dTrace)
                     Deko3DTraceToken("Cd");
-                dkCmdBufClearDepthStencil(cmd, clearDepth, depthValue, clearStencil ? 0xFF : 0, uint8_t(stencilValue));
+                if ((g_deko3dAblate & 0x20000u) && framebuffer && framebuffer->getWidth() == 1229) [[unlikely]]
+                    clearDepth = false;  // (A/B 452, as above)
+                if (clearDepth || clearStencil) [[likely]]
+                    dkCmdBufClearDepthStencil(cmd, clearDepth, depthValue, clearStencil ? 0xFF : 0, uint8_t(stencilValue));
             }
         }
         restoreScissors();
@@ -2842,6 +3055,13 @@ namespace plume {
             format = DkImageFormat_RGBA8_Unorm;
         const uint32_t count = std::max<uint32_t>(desc.textureCount, 2);
         std::vector<const DkImage *> images;
+        // nfsmw-nx (2026-12-20, Switch Frame Tap): every image in one memory block of exactly their size, with nothing
+        // mapped for the GPU beside it (makeIsolatedBlock). With a block for each image, in the region next to the other
+        // render targets, a capture tool that looks for the display's buffers in the process's memory has dozens of
+        // candidates of the same size and shows another one (or black). The last image is not padded: the block ends
+        // where it ends. None made: a block for each image, as before.
+        DkMemBlock shared = nullptr;
+        uint32_t sharedStep = 0;
         for (uint32_t i = 0; i < count; i++) {
             auto t = std::make_unique<Deko3DTexture>(device);
             t->desc = RenderTextureDesc::ColorTarget(w, h, desc.format);
@@ -2859,7 +3079,14 @@ namespace plume {
             dkImageLayoutInitialize(&t->layout, &m);
             const uint32_t size = uint32_t(dkImageLayoutGetSize(&t->layout));
             const uint32_t align = dkImageLayoutGetAlignment(&t->layout);
-            DkMemBlock block = device->makeBlock(alignUp(size, std::max<uint32_t>(align, DK_MEMBLOCK_ALIGNMENT)), DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "swapchain image");
+            if (i == 0) {
+                sharedStep = alignUp(size, std::max<uint32_t>(align, DK_MEMBLOCK_ALIGNMENT));
+                shared = device->makeIsolatedBlock(sharedStep * (count - 1) + size,
+                                                   DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "swapchain images");
+                if (shared)
+                    blocks.push_back(shared);
+            }
+            DkMemBlock block = shared ? shared : device->makeBlock(sharedStep, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "swapchain image");
             if (!block) {
                 // sasrt-nx (2026-12-02; the 1.0.x crash log on the user's card: dkImageInitialize on a null block here,
                 // the heap out): no swapchain this time. makeBlock raised the memory emergency (the renderer frees what
@@ -2872,12 +3099,18 @@ namespace plume {
                 blocks.clear();
                 return false;
             }
-            blocks.push_back(block);
-            dkImageInitialize(&t->image, &t->layout, block, 0);
+            if (!shared)
+                blocks.push_back(block);
+            dkImageInitialize(&t->image, &t->layout, block, shared ? i * sharedStep : 0);
             t->valid = true;
             images.push_back(&t->image);
             textures.push_back(std::move(t));
         }
+        // tekken6-nx (2026-12-22, from nfsmw-nx 2.0.1, its issue 38): libnx's nwindowReleaseBuffers leaves the window's
+        // format at 0, not at ~0 ("not set", as nwindowCreate does), so a swapchain made again (docking, undocking) would
+        // register its images with format 0; firmware 23.0.1 refuses that swapchain's first dequeue (2359-0001).
+        if (nwindowIsValid(window) && !window->slots_configured && window->format == 0)
+            window->format = ~0U;
         DkSwapchainMaker sm;
         dkSwapchainMakerDefaults(&sm, device->dk, window, images.data(), count);
         swapchain = dkSwapchainCreate(&sm);
@@ -2888,8 +3121,18 @@ namespace plume {
         // port 165: Deko3DOptions::swapInterval refreshes an image with vsync
         const uint32_t interval = std::min<uint32_t>(std::max<uint32_t>(Deko3DGetOptions().swapInterval, 1u), 4u);
         dkSwapchainSetSwapInterval(swapchain, vsync ? interval : 0);
-        logf("swapchain: %u images of %ux%u (format %d, %s), swap interval %u", count, w, h, int(format),
-             Deko3DGetOptions().swapchainCompression ? "compressed" : "not compressed", vsync ? interval : 0u);
+        logf("swapchain: %u images of %ux%u (format %d, %s), swap interval %u, %s", count, w, h, int(format),
+             Deko3DGetOptions().swapchainCompression ? "compressed" : "not compressed", vsync ? interval : 0u,
+             shared ? "in one block of their own" : "a block for each");
+        if (shared) {  // what a capture tool sees: the entry of the kernel's memory map at the first image
+            MemoryInfo info{};
+            u32 page = 0;
+            const u64 at = reinterpret_cast<u64>(dkMemBlockGetCpuAddr(shared));
+            if (at && R_SUCCEEDED(svcQueryMemory(&info, &page, at)))
+                logf("swapchain: block %p of %u KiB; the memory map's entry there: %p, %llu KiB, %u device mappings",
+                     reinterpret_cast<void *>(at), dkMemBlockGetSize(shared) >> 10, reinterpret_cast<void *>(info.addr),
+                     (unsigned long long)(info.size >> 10), info.device_refcount);
+        }
         return true;
     }
 

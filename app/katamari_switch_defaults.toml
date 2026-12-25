@@ -198,7 +198,7 @@ banjo_renut_portrait_msaa_samples = 2
 banjo_renut_render_height_handheld = 720
 banjo_renut_render_height_docked = 720  # tekken6-nx (2026-12-07): docked 3D at the game's 1024x576
 banjo_renut_display_height_docked = 1080
-banjo_renut_upscale_filter = 0
+banjo_renut_upscale_filter = 6  # tekken6-nx (2026-12-25): MAKO by default (the base: 0, bilinear)
 banjo_renut_host_mips = false
 banjo_deko3d_async_variants = true
 banjo_renut_stall_present = false
@@ -243,7 +243,6 @@ katamari_hand_matrix_copy = true
 katamari_hand_matrix_multiply = true
 katamari_hand_matrix_translation = true
 katamari_hand_sphere_box = false
-banjo_xma_frame_cache = false
 # tekken6-nx (2026-11-23, console): native rain/snow particle updates (+4.7 / +5.3 fps in those stages).
 tekken_native_particles = true
 # tekken6-nx (2026-11-23): the 32-page NEON PagesClean scan from the render-thread round (28 min of Arcade and story mode
@@ -270,9 +269,26 @@ tekken_vertex_raw_layout = true
 mw3_thread_cpu_inherit = true
 # tekken6-nx (2026-11-09 / 11-21, the rain-stage freeze): PulseEvent as Windows does it (the base's port 404 of
 # tekken6-nx's fix, its address-wait form) and the RainCondvar pulse latch on top (thread_pulse_latch_names, default
-# "RainCondvar"); tekken6-nx proved the rain stages on the console with both.
+# "RainCondvar" in 2.0; since the base sync of 2026-12-18 its default is empty, so it is named here); tekken6-nx proved the
+# rain stages on the console with both.
 thread_event_pulse_exact = true
+thread_pulse_latch_names = "RainCondvar"
 # tekken6-nx (2026-11-21, console A/B done there): the mutant CAS acquire and the semaphore address wait, both on in
 # tekken6-nx's releases (the base keeps them off until a console A/B).
 thread_mutant_acquire_fast = true
 thread_semaphore_address_wait = true
+
+# tekken6-nx (base sync 2026-12-18): the base took these fixes of tekken6-nx 2.0 (ports 806-823) with their keys off by
+# default; their defaults were on in 2.0, so they are named here.
+# The frame's composite (SMAA, internal resolution, HUD upscale): Tekken's copy shader, into the 1280-wide front target only.
+banjo_renut_smaa_after_ps = "D1B17C6623378102"
+banjo_renut_composite_min_width = 1280
+# Any controller can start the game: users 1-3 answer as user 0 (no "gamer profile has changed" loop).
+xam_all_users_signed_in = true
+# The gamer picture beside the player's name: profile.png / profile.jpg next to the NRO, else the console's first user's
+# icon (app/src/gamer_picture.cpp).
+gamer_picture_user = 0
+# No gamer picture: a transparent tile, not the white square beside the player's name.
+xam_gamer_picture_transparent = true
+# Azazel's crystal body: a 2D texture sampled as a cube gets a cube made of it.
+renut_cube_twin = true

@@ -117,6 +117,29 @@
 #define RENUT_VERTEX_INPUTS_POSITION5_6_ROWS(X)
 #endif
 
+// Port 820 (mua-nx 53c8f885, 2026-12-04): PSIZE0-2, which Marvel: Ultimate Alliance's particle vertex shader
+// (vs_a20bfb80aaf6c745, shaders/particle.igb) reads as vertex inputs: with no rows they had no vk::location and DXC refused
+// the SPIR-V (the pgr3-nx failure above), so the shader was left out of the cache and its particle draws were skipped.
+// Locations 29-31, free while POSITION5-7, NORMAL2, POSITION5_6, COLORS and MORPH are off. A port switch like those, OFF
+// by default here (every pipeline would get three more zero-stream attributes; mua-nx defines it 1); the host binds the
+// rows (render/vertex_format.cpp reads this table; PointSize is its name for usage PSIZE). With another set that takes 29-31
+// on it is an error, not a silent drop of the rows (the shader would then be left out as before).
+#ifndef RENUT_VERTEX_INPUT_PSIZE
+#define RENUT_VERTEX_INPUT_PSIZE 0
+#endif
+#if RENUT_VERTEX_INPUT_PSIZE && (defined(RENUT_VERTEX_INPUTS_MORPH) || RENUT_VERTEX_INPUTS_POSITION5_7 || \
+                                 RENUT_VERTEX_INPUT_NORMAL2 || RENUT_VERTEX_INPUTS_POSITION5_6 || RENUT_VERTEX_INPUTS_COLORS)
+#error "RENUT_VERTEX_INPUT_PSIZE shares its locations (29-31) with MORPH, POSITION5_7, NORMAL2, POSITION5_6 and COLORS"
+#endif
+#if RENUT_VERTEX_INPUT_PSIZE
+#define RENUT_VERTEX_INPUT_PSIZE_ROWS(X) \
+    X(PointSize, 0, 29) \
+    X(PointSize, 1, 30) \
+    X(PointSize, 2, 31)
+#else
+#define RENUT_VERTEX_INPUT_PSIZE_ROWS(X)
+#endif
+
 // Port 609: RENUT_VERTEX_INPUTS_COLORS takes 23-27 and 29-31, which the other port sets take too.
 #if RENUT_VERTEX_INPUTS_COLORS && (defined(RENUT_VERTEX_INPUTS_MORPH) || RENUT_VERTEX_INPUTS_POSITION5_7 || \
                                    RENUT_VERTEX_INPUT_NORMAL2 || RENUT_VERTEX_INPUTS_POSITION5_6)
@@ -154,7 +177,8 @@
     X(Tangent,   1, 28)  /* rr6-nx (23 there) */ \
     RENUT_VERTEX_INPUTS_29_31(X) \
     RENUT_VERTEX_INPUT_NORMAL2_ROW(X) \
-    RENUT_VERTEX_INPUTS_POSITION5_6_ROWS(X)
+    RENUT_VERTEX_INPUTS_POSITION5_6_ROWS(X) \
+    RENUT_VERTEX_INPUT_PSIZE_ROWS(X)
 
 // SPEC_CONSTANTS_ONLY keeps the HLSL below out of host C++ TUs, which IntelliSense would otherwise parse.
 #if (!defined(__cplusplus) || defined(__INTELLISENSE__)) && !defined(SHADER_COMMON_SPEC_CONSTANTS_ONLY)
@@ -340,7 +364,12 @@ uint g_SpecConstants();
 
 #ifdef RENUT_RECOMP
 // halo3-nx (2026-11-02): loop constant N from the device, unpacked as a shader's own definition is: count, start, step, each a signed byte.
-#define g_LoopConstant(n) int4(int(g_LoopConstantWord(n) << 24) >> 24, int(g_LoopConstantWord(n) << 16) >> 24, \
+#define g_LoopConstantSigned(n) int4(int(g_LoopConstantWord(n) << 24) >> 24, int(g_LoopConstantWord(n) << 16) >> 24, \
+                                     int(g_LoopConstantWord(n) << 8) >> 24, int(g_LoopConstantWord(n)) >> 24)
+// Port 915 (evil_within-nx dbd9f88a, 2d6dd2be): Xenos SQ_LOOP_CONST is count (bits 0..7) and start (bits 8..15), each 0..255
+// UNSIGNED, then step (bits 16..23, signed). The signed form above turned a count or start of 128..255 negative (a loop
+// of 200 passes ran none); the translator emits g_LoopConstantSigned only with RENUT_RECOMP_LOOP_UNSIGNED=0.
+#define g_LoopConstant(n) int4(int(g_LoopConstantWord(n) & 0xFFu), int((g_LoopConstantWord(n) >> 8) & 0xFFu), \
                                int(g_LoopConstantWord(n) << 8) >> 24, int(g_LoopConstantWord(n)) >> 24)
 #endif
 
@@ -716,6 +745,13 @@ float4 tfetch2DLevel(uint resourceDescriptorIndex, uint samplerDescriptorIndex, 
         texCoord + offset / getTexture2DSize(resourceDescriptorIndex), lod), resourceDescriptorIndex, samplerDescriptorIndex);
 }
 
+// Port 916 (evil_within-nx dbd9f88a): explicit-gradient fetches (useRegGradients: the gradients setGradientsH / setGradientsV stored).
+float4 tfetch2DGrad(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float2 texCoord, float2 offset, float2 ddxVal, float2 ddyVal)
+{
+    return renutSigns(getTexture2D(resourceDescriptorIndex).SampleGrad(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
+        texCoord + offset / getTexture2DSize(resourceDescriptorIndex), ddxVal, ddyVal), resourceDescriptorIndex, samplerDescriptorIndex);
+}
+
 // vivapinata-nx (2026-11-03): a fetch's own LOD bias, added to the computed LOD (and to the sampler's).
 float4 tfetch2DBias(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float2 texCoord, float2 offset, float bias)
 {
@@ -824,6 +860,15 @@ float4 tfetchStackedLevel(uint resourceDescriptorIndex, uint samplerDescriptorIn
         coords.weight);
 }
 
+float4 tfetchStackedGrad(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, float3 offset, float3 ddxVal, float3 ddyVal)
+{
+    Texture2DArray<float4> texture = getStackedTexture(resourceDescriptorIndex);
+    SamplerState samplerState = g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)];
+    StackedCoords coords = getStackedCoords(resourceDescriptorIndex, texCoord, offset);
+    return lerp(texture.SampleGrad(samplerState, coords.coord0, ddxVal.xy, ddyVal.xy),
+        texture.SampleGrad(samplerState, coords.coord1, ddxVal.xy, ddyVal.xy), coords.weight);
+}
+
 // Port 417 (sleeping-dogs-nx's Xenos LOD rules): the computed LOD plus a bias, for stacked, 3D and cube fetches too.
 float4 tfetchStackedBias(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, float3 offset, float bias)
 {
@@ -851,6 +896,15 @@ float4 tfetch3DLevel(uint resourceDescriptorIndex, uint samplerDescriptorIndex, 
             resourceDescriptorIndex, samplerDescriptorIndex);
     return renutSigns(getTexture3D(resourceDescriptorIndex).SampleLevel(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
         texCoord + offset / getTexture3DSize(resourceDescriptorIndex), lod), resourceDescriptorIndex, samplerDescriptorIndex);
+}
+
+float4 tfetch3DGrad(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, float3 offset, float3 ddxVal, float3 ddyVal)
+{
+    if (isStackedTexture(resourceDescriptorIndex))
+        return renutSigns(tfetchStackedGrad(resourceDescriptorIndex, samplerDescriptorIndex, texCoord, offset, ddxVal, ddyVal),
+            resourceDescriptorIndex, samplerDescriptorIndex);
+    return renutSigns(getTexture3D(resourceDescriptorIndex).SampleGrad(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
+        texCoord + offset / getTexture3DSize(resourceDescriptorIndex), ddxVal, ddyVal), resourceDescriptorIndex, samplerDescriptorIndex);
 }
 
 float4 tfetch3DBias(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, float3 offset, float bias)
@@ -910,6 +964,12 @@ float4 tfetchCubeLevel(uint resourceDescriptorIndex, uint samplerDescriptorIndex
 {
     return renutSigns(g_TextureCubeDescriptorHeap[renutDescriptor(resourceDescriptorIndex)].SampleLevel(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
         RENUT_CUBE_DIRECTION(cubeMapData, texCoord.z), lod), resourceDescriptorIndex, samplerDescriptorIndex);
+}
+
+float4 tfetchCubeGrad(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, inout CubeMapData cubeMapData, float3 ddxVal, float3 ddyVal)
+{
+    return renutSigns(g_TextureCubeDescriptorHeap[renutDescriptor(resourceDescriptorIndex)].SampleGrad(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
+        RENUT_CUBE_DIRECTION(cubeMapData, texCoord.z), ddxVal, ddyVal), resourceDescriptorIndex, samplerDescriptorIndex);
 }
 
 float4 tfetchCubeBias(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, inout CubeMapData cubeMapData, float bias)

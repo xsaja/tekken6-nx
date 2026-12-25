@@ -39,6 +39,8 @@
 #include <rex/system/xthread.h>
 #include <rex/kernel/guest_block_hook.h>  // game-code batch 4, idea 256
 #include <rex/system/thread_cpu_rule.h>  // port 531
+#include <rex/runahead.h>
+#include <rex/trail.h>
 #include <rex/thread.h>
 #include <rex/vec128.h>
 
@@ -50,6 +52,7 @@
 
 #include <rex/system/kernel_exact_rules.h>  // port 579
 REXCVAR_DECLARE(bool, kernel_suspend_counts_exact);  // port 579 (xboxkrnl_threading.cpp)
+REXCVAR_DECLARE(bool, kernel_suspend_counts_signed);  // port 978 (xboxkrnl_threading.cpp)
 
 // asura-nx (v1.0.0), off by default (Asura's own layout): with the guest core layout (banjo_renut_core_layout), the
 // main XThread raised to 0x30 (above the 0x3B workers and the timer queue, below the render thread 0x2C and audio), and
@@ -249,6 +252,8 @@ XThread::XThread(KernelState* kernel_state, uint32_t stack_size, uint32_t xapi_t
 }
 
 XThread::~XThread() {
+  if (thread_state_) rex::trail::ThreadEnds(thread_state_->context());  // port 779 (one that never reached Exit)
+  if (thread_state_) rex::runahead::ThreadEnds(thread_state_->context());  // T14
   if (main_fiber_) {
     main_fiber_->Destroy();
     main_fiber_ = nullptr;
@@ -757,6 +762,8 @@ X_STATUS XThread::Exit(int exit_code) {
   // into pthread_exit(). Otherwise ReleaseHandle() below may delete `this`
   // while this method is still running.
   auto self = retain_object(this);
+  rex::trail::ThreadEnds(thread_state_->context());  // port 779
+  rex::runahead::ThreadEnds(thread_state_->context());  // T14
 
   // Mark as terminated before running down APCs.
   auto kthread = guest_object<X_KTHREAD>();
@@ -805,6 +812,8 @@ X_STATUS XThread::Exit(int exit_code) {
 
 X_STATUS XThread::Terminate(int exit_code) {
   // TODO(benvanik): inform the profiler that this thread is exiting.
+  rex::trail::ThreadEnds(thread_state_->context());  // port 779
+  rex::runahead::ThreadEnds(thread_state_->context());  // T14
 
   // Set exit code.
   X_KTHREAD* thread = guest_object<X_KTHREAD>();
@@ -913,9 +922,12 @@ void XThread::Execute() {
   RexAppGuestThreadStarting(creation_params_.start_address, creation_params_.start_context, base,
                             thread_name_.c_str(), active_cpu());
 
+  if (guest_thread_) rex::trail::ThreadStarts(ctx, thread_name_.c_str(), base);  // port 779
+  if (guest_thread_) rex::runahead::ThreadStarts(ctx, thread_name_.c_str());  // T14 (rex/runahead.h)
+
   // Execute the function
   REXSYS_NOISY_DEBUG("XThread::Execute - Calling function at {:08X}", address);
-  func(*ctx, base);
+  rex::ppc::CallGuest(func, *ctx, base);
 
   exit_code = static_cast<int>(ctx->r3.u32);
 
@@ -1223,6 +1235,14 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
   if (out_suspend_count) {
     *out_suspend_count = previous_suspend_count;
   }
+  // Port 978 (rr6-nx's sync, 2026-12-19; kernel_suspend_counts_signed), with port 579's exact counts: a resume of a
+  // running thread (count 0 or below) is remembered in the count and wakes nothing (rex::kernel_exact::ResumeWakes; see
+  // XThread::Suspend).
+  static const bool counts_signed =
+      REXCVAR_GET(kernel_suspend_counts_exact) && REXCVAR_GET(kernel_suspend_counts_signed);
+  if (counts_signed && !rex::kernel_exact::ResumeWakes(previous_suspend_count)) {
+    return X_STATUS_SUCCESS;
+  }
   return thread_->Resume(&unused_host_suspend_count) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
 #elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
   bool should_resume_host = false;
@@ -1262,10 +1282,21 @@ X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
   uint8_t previous_suspend_count;
   // Port 579 (kernel_suspend_counts_exact, upstream v0.13.0 3dfaf6d): the console stops at 127 and leaves the count.
   static const bool counts_exact = REXCVAR_GET(kernel_suspend_counts_exact);
+  // Port 978 (kernel_suspend_counts_signed, on; only with the exact counts). false: port 579 as taken.
+  static const bool counts_signed = counts_exact && REXCVAR_GET(kernel_suspend_counts_signed);
   if (counts_exact) {
+    // rr6-nx (2026-12-19): the count read as signed (rex::kernel_exact::PendingResume / SuspendStops / ResumeWakes):
+    // on Windows Resume takes one off unconditionally, so resumes that reach a running thread leave it below zero
+    // (255 = -1, 254 = -2: resumes waiting). Such a count is not a suspension at the cap: the suspend is allowed and
+    // goes toward 0, and it stops the thread only when the count becomes positive. Refused at 255 (port 579 as taken),
+    // the count stayed there; let through but stopping the thread at -1 (as before port 579), the thread slept with a
+    // resume owed. Ridge Racer 6's worker 82207690 is resumed by its main thread and by itself (requests it queues for
+    // itself) and suspends itself: it ended suspended at 127, or at 255, and the game sat at "Now Loading" for good in
+    // about one PC run in four (the Switch's Resume never goes below 0).
     previous_suspend_count = count->load();
     do {
-      if (!rex::kernel_exact::SuspendAllowed(previous_suspend_count))
+      if (!rex::kernel_exact::SuspendAllowed(previous_suspend_count) &&
+          !(counts_signed && rex::kernel_exact::PendingResume(previous_suspend_count)))
         return X_STATUS_SUSPEND_COUNT_EXCEEDED;
     } while (!count->compare_exchange_weak(previous_suspend_count, uint8_t(previous_suspend_count + 1)));
   } else {
@@ -1276,6 +1307,13 @@ X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
   }
 
   uint32_t unused_host_suspend_count = 0;
+  if (counts_signed) {
+    // rr6-nx: a resume was waiting (the count still 0 or below): the thread goes on.
+    if (!rex::kernel_exact::SuspendStops(uint8_t(previous_suspend_count + 1))) {
+      return X_STATUS_SUCCESS;
+    }
+    return thread_->Suspend(&unused_host_suspend_count) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+  }
   // Wrapped to 0 - treat as not suspended.
   if (guest_thread->suspend_count == 0) {
     return X_STATUS_SUCCESS;

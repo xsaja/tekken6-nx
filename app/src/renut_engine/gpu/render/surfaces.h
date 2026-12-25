@@ -237,6 +237,11 @@ void RedirectToUiSurfaceLocked();
 // (render/ui_scale.cpp, UiDepthAfterCompositeLocked) the first time in the frame.
 HostSurface *UiDepthSurfaceLocked(HostSurface *scene_depth);
 void RedirectDepthToUiLocked();
+// The user (2026-12-18, Katamari; banjo_renut_ui_follow_ps): after the redirect, a final copy (its draw writes the whole
+// target) into 'target', another colour target of the composite target's size, format and samples: 'target' gets a UI
+// target of its own at the display's resolution and, to the Swap, lookups of it answer that. Once a frame; false (the draw
+// as it was) when any condition fails or the target cannot be made.
+bool FollowUiLocked(HostSurface *target);
 bool UiRedirectedLocked();
 // The frame's final composite was drawn (gameplay: the 3D image is at the internal resolution next frame).
 void NoteCompositeLocked();
@@ -343,6 +348,10 @@ void ReleaseHostSurfaceLocked(u32 surface_va);
 // Bindless slot of the surface's target (the depth plane for depth targets,
 // multisampled when the target is), or kInvalidDescriptor.
 uint32_t SurfaceSampleSlotLocked(HostSurface *surface);
+// pgr3-nx (2026-12-14, pgr3_post_handover): the colour target whose image lacks a part of its content until something needs it
+// (render/draw.cpp, g_pgr3_pending), or null; and the call before its image is sampled.
+extern HostSurface *g_pgr3_pending_surface;
+void Pgr3PendingBeforeReadLocked();
 // banjo-nx (2026-10-18): its stencil view's slot (uint), or kInvalidDescriptor.
 uint32_t SurfaceStencilSlotLocked(HostSurface *surface);
 

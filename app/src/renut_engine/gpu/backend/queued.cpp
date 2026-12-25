@@ -7,6 +7,7 @@
 #include "renut_engine/gpu/ssasr_host50.h"  // ssasr-nx (2026-11-26, batch 4)
 #include "renut_engine/gpu/backend/latched_switch.h"  // ssasr-nx (2026-11-27, loads batch L107)
 #include "renut_engine/gpu/backend/delta_layout_guard.h"  // port 391 (2026-11-28)
+#include "renut_engine/gpu/backend/unmarked_groups.h"  // port 834 (pes13-nx)
 #include "renut_engine/gpu/backend/marked_compare_rule.h"  // port 594
 #include "renut_engine/gpu/render/draw.h"  // port 601 (kanelynch-nx): kDeviceOwnDeclarationBegin / End
 
@@ -33,6 +34,7 @@
 #include <rex/cvar.h>
 
 #include "renut_engine/gpu/guest/callbacks.h"
+#include <rex/kernel/guest_block_hook.h>  // renut-ultimate (2026-12-18, A/B 745 / 746): g_kernel_fast
 #include "renut_engine/gpu/guest/guest_records.h"  // blur-nx (2026-11-13, #13): records::Lookup
 #include "renut_engine/gpu/guest/resources.h"      // blur-nx (2026-11-13, #13): ShaderRecord
 #include "renut_engine/gpu/shaders/shader_cache.h"  // blur-nx (2026-11-13, #13): ShaderCacheEntry::floatConstants
@@ -45,9 +47,11 @@
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
 #include "renut_engine/gpu/line_compare.h"
+#include "renut_engine/gpu/host30_ab.h"  // renut-ultimate (2026-12-18): group A/B targets 695-699
 
 REXCVAR_DECLARE(bool, blur_renut_flush_fast_local);  // blur-nx (2026-11-17): defined in guest/command_buffers.cpp
 REXCVAR_DECLARE(bool, banjo_renut_host_packets);     // pgr4-nx (2026-12-07): defined in render/draw.cpp
+REXCVAR_DECLARE(bool, renut_binding_probes_relaxed);  // renut-ultimate (2026-12-18, A/B 705): d3d/hooks/shader.cpp
 
 // banjo-nx (2026-10-20, from sa2-nx): see SnapshotKind below.
 REXCVAR_DEFINE_BOOL(banjo_renut_snapshot_deltas, true, "Banjo/Enhancements",
@@ -112,6 +116,22 @@ REXCVAR_DEFINE_INT32(renut_delta_layout_guard_looks, 1024, "Banjo/Enhancements",
                      "With renut_delta_layout_guard: the clean looks (with changed groups seen) after which it stops "
                      "looking for the rest of the run (1024 at 256: about 262,000 captures). 0: it looks all run")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 834 (pes13-nx f44d36ae, 2026-12-11, GPL-3.0; the lineups' blue veil and the match's missing HUD): PES 2013 writes
+// the vertex shader's float constants c0-c3 (its 2D draws' pixel-to-clip scale and offset: c1, c2) with no dirty mark (the
+// layout guard tripped on vertex group 0). The delta chain sends only marked groups, so those draws took another pass's
+// c0-c3 (positions in pixels, w 1/32: off screen). The groups named here are compared at each of the chain's captures with
+// what the last one saw (64 bytes a group) and marked when they changed. Hex masks, bit 63 - group (as m_Pending). Off (0)
+// by default: it costs a 64-byte compare a named group a capture, and a game turns it on after its guard trips (PES 2013's
+// toml: vs "8000000000000000").
+REXCVAR_DEFINE_STRING(pes13_renut_unmarked_vs_groups, "0", "Banjo/Enhancements",
+                      "The vertex shader float constant groups (hex, bit 63 - group of four registers) a game writes "
+                      "with no dirty mark: compared at each capture of the delta chain and marked when they changed "
+                      "(PES 2013: 8000000000000000, group 0). A text that is no hex number of up to 16 digits turns it "
+                      "off. 0: off")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_STRING(pes13_renut_unmarked_ps_groups, "0", "Banjo/Enhancements",
+                      "As pes13_renut_unmarked_vs_groups, for the pixel shader's float constants. 0: off")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // bangaio-nx (2026-10-29, v6): see PrefetchDeltaLines.
 REXCVAR_DEFINE_BOOL(banjo_renut_delta_prefetch, true, "Banjo/Enhancements",
                     "Renut's renderer (banjo_renut_snapshot_deltas): a queued draw first asks for the device and shadow "
@@ -169,6 +189,12 @@ REXCVAR_DEFINE_BOOL(banjo_renut_neon_compare, true, "Banjo/Enhancements",
 // ssasr-nx's PC census: at 32 MB thousands made and deleted every 10 s; at 96 MB none after warm-up. Mind the heap.
 // The user (2026-11-27): 64 MB by default (Beautiful Katamari: 30.5 MB held at 32 with none made, 47.8 MB with the
 // submit worker on).
+REXCVAR_DEFINE_INT32(renut_capture_pool_count, 8192, "Renut",
+                     "Renut's renderer, without banjo_renut_small_captures: how many queued draws' captures the pool keeps for "
+                     "later (2,048 before: a game that draws more a frame had the rest deleted by the render thread and made "
+                     "again by its own, every frame). Past 2,048 only while ssasr_capture_pool_mb has room")
+    .range(2048, 16384)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(ssasr_capture_pool_mb, 64, "Banjo/Enhancements",
                      "The capture pool's byte cap in MB (8-512): 64 (the user's default, 2026-11-27; 32 before); ssasr-nx "
                      "uses 96 (its census: the pool's churn gone). Check the game's heap headroom first (ssasr_renut_host50_census's capture pool line)")
@@ -210,6 +236,42 @@ REXCVAR_DEFINE_BOOL(banjo_renut_deferred_chain, false, "Banjo/Enhancements",
 namespace renut::gpu {
 
 namespace {
+
+// renut-ultimate (2026-12-18): the draw thread host-code rounds' line (set once a frame by RefreshDrawHot).
+struct alignas(64) HostRoundFlags {  // renut-ultimate (2026-12-18): the round's switches and copies, once a frame
+  bool chain_ahead = false, copy_ahead = false, probes_relaxed = false;  // A/B 706, 707, 705
+  // the second round's kept ones (renut_host_round2; the split's 682)
+  int8_t binding_known = -1;     // A/B 724: bit 0 recorded binds on, bit 1 lock-free (-1: ask)
+  bool marks_slot = false;       // A/B 726
+  bool tags_off = false;         // A/B 728: g_tags_narrow found off
+  bool stack_first = false;      // A/B 730
+  bool dev_from_line = false;    // A/B 732
+  bool cap_line = false;         // A/B 733
+  uint64_t cap = ~uint64_t(0);   // (A/B 733) renut_ring_backlog_cap, latched by the first draw (~0: not yet)
+  // the third round (renut_host_round3, 735-749)
+  bool dev_capture = false;      // A/B 737
+  bool measure_line = false;     // A/B 738 (with measure_skip: A/B 245's off half)
+  bool measure_skip = false;
+  bool fresh_line = false;       // A/B 739 (with binding_reset: BindingResetOn())
+  bool binding_reset = false;
+  bool n15_line = false;         // A/B 747 (with n15: host50 N15)
+  bool n15 = false;
+  bool lazy_resize = false;      // A/B 748
+  bool inline_rc = false;        // A/B 749
+  // the fourth round's kept one (renut_host_round4; the split's 685, with 758 on the setter line)
+  bool index_ahead = false;      // A/B 753
+};
+static_assert(sizeof(HostRoundFlags) == 64, "the round's line stays one line");
+HostRoundFlags g_host_round;
+// (A/B 707) the lines of [p, p + n) asked for writing, the first 2 KB of them (a hint: prfm never faults; past that the
+// core's stream prefetch follows the copy, and more prfm cost more than they save).
+// (2026-12-19, rr6-nx's sync: not named PrefetchForWrite, a Windows SDK macro (winnt.h) that stopped the PC build)
+[[gnu::always_inline]] inline void PrefetchLinesForWrite(const void *p, size_t n) {
+  const char *c = static_cast<const char *>(p);
+  n = std::min<size_t>(n, 2048);
+  for (size_t k = 0; k < n; k += 64)
+    __builtin_prefetch(c + k, 1);
+}
 
 // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_snapshot_deltas): how a queued draw holds its device.
 //   Whole:  DrawCapture::state is the device's first kDeviceSnapshotSize bytes (every draw before; the Begin*Vertices
@@ -357,8 +419,9 @@ class CapturePool {
 public:
   // pgr4-nx (2026-12-05): see DrawCapture::measured.
   static void Measure(DrawCapture &c) {
-    if (banjo::renut_gpu::g_ab_off_plain == 245) [[unlikely]]  // A/B 245: measured in Give, as before
-      return;
+    // renut-ultimate (A/B 738): A/B 245's half from the round line, not the A/B word's line at every draw.
+    if (g_host_round.measure_line ? g_host_round.measure_skip : banjo::renut_gpu::g_ab_off_plain == 245) [[unlikely]]
+      return;  // A/B 245: measured in Give, as before
     c.held = HeldBytes(c);
     c.big = IsBig(c);
     c.measured = true;
@@ -575,6 +638,14 @@ private:
   // 12.9 KB each: the byte cap holds them to about as many as before (32 MB: 2,048 of those were 26 MB).
   static constexpr size_t kMaxFree = 2048;        // more than a frame's draws in flight (banjo-nx: ~2,000 a frame)
   static constexpr size_t kMaxFreeSmall = 8192;   // bangaio-nx: twice the storm's
+  // pgr3-nx (2026-12-14, renut_capture_pool_count): without banjo_renut_small_captures the pool kept 2,048. PGR3's eight cars draw
+  // 3,000 to 4,600 times a frame, so the render thread deleted a thousand captures and more every frame (each a free under the
+  // malloc lock: _free_r and its mutex 5 % of its samples on the console) and the game thread made them again, 12.9 KB zeroed
+  // each. Past 2,048 the byte cap holds (ssasr_capture_pool_mb).
+  static size_t MaxFree() {
+    static const size_t v = size_t(std::clamp(int(REXCVAR_GET(renut_capture_pool_count)), 2048, 16384));
+    return v;
+  }
   // ssasr-nx (2026-11-27, the malloc follow-up's third fix): 96 MB, was 32. The PC census: the pool at 28-31 MB of the
   // 32 in five reports of six, making and deleting 3,700-4,700 captures a report (each new one empty, grown again on the
   // game thread). The console's heap at its race peak: 1,244 MB in use of 3,030 (14 MB of it free in 83,568 pieces:
@@ -599,7 +670,8 @@ private:
     std::vector<DrawCapture *> &list = big ? big_ : free_;
     std::vector<u32> &held = big ? big_held_ : free_held_;
     const size_t count = free_.size() + big_.size();
-    if (small ? count >= kMaxFreeSmall || held_ + c_held > MaxHeldBytes() : count >= kMaxFree)
+    if (small ? count >= kMaxFreeSmall || held_ + c_held > MaxHeldBytes()
+              : count >= MaxFree() || (count >= kMaxFree && held_ + c_held > MaxHeldBytes()))  // pgr3-nx (2026-12-14)
       return false;
     list.push_back(c);
     held.push_back(c_held);
@@ -620,7 +692,7 @@ private:
     // back in either is taken in either).
     if (c.measured)
       c.measured = false;
-    if (c.binding && BindingResetOn())
+    if (c.binding && (g_host_round.fresh_line ? g_host_round.binding_reset : BindingResetOn()))  // (A/B 739)
       c.binding = 0;
   }
   // N23: a capture that holds a whole device's state, a narrowed device or a Begin*Vertices draw's vertices.
@@ -766,8 +838,12 @@ bool g_capture_full_check = false;
 // holder of lower priority on the same core gets to run (a yield would not let it). Item 13 off: the std::mutex.
 class ChainMutex {
 public:
+  // renut-ultimate (2026-12-18, renut_chain_mutex_latched, A/B 708): host50 #13 (the one-word lock, else the fallback
+  // mutex) read at every lock and unlock from ssasr_host50's switch line, which the game's code between two draws
+  // pushes out; RefreshDrawHot copies it here once a frame (the item is fixed: only where it is read from changes).
+  std::atomic<bool> fast_{false};
   void lock() {
-    if (!::ssasr::host50::On(13)) [[unlikely]] {
+    if (!fast_.load(std::memory_order_relaxed) && !::ssasr::host50::On(13)) [[unlikely]] {
       fallback_.lock();
       return;
     }
@@ -776,7 +852,7 @@ public:
     LockSlow();
   }
   void unlock() {
-    if (!::ssasr::host50::On(13)) [[unlikely]] {
+    if (!fast_.load(std::memory_order_relaxed) && !::ssasr::host50::On(13)) [[unlikely]] {
       fallback_.unlock();
       return;
     }
@@ -1735,6 +1811,14 @@ struct DeltaChain {
   bool fallback_groups = false;  // port 759: the same in the compare without marks, set at the rebase
   bool kick_notes = false;       // pgr4-nx (2026-12-10): SasrtKickNotesOn() (latched: init-only), set at the rebase
   bool next_delta_prefetch = false;  // pgr4-nx (2026-12-10, A/B 601): QueueDraw's end, set at the rebase
+  // renut-ultimate (2026-12-18, Katamari's draw thread): switches each draw read from lines of their own, here on the
+  // chain's first line (which every draw reads for its lock), set once a frame by RefreshDrawHot. Each 1: its fast form.
+  std::atomic<int8_t> skip_unmarked{0};  // A/B 710: no unmarked groups configured (MarkUnmarkedGroups only returns)
+  std::atomic<int8_t> staging{-1};       // A/B 711: StagingOn()'s answer (-1: ask it)
+  std::atomic<int8_t> skip_guard{0};     // A/B 712: the layout guard retired (Restart clears it)
+  std::atomic<int8_t> skip_twin{0};      // A/B 713: tile twins off (TakeTwinCapture only returns)
+  std::atomic<int8_t> deltas_on{-1};     // A/B 715: DeltasOn()'s answer (-1: ask it)
+  std::atomic<int8_t> ready_inline{0};   // A/B 716: QueueDraw looks at the waiting callbacks' count itself
   uint64_t deltas = 0, rebases = 0, bytes = 0, chunks = 0, groups = 0;  // the 10 s report's
   uint64_t whole = 0;  // banjo-nx (from sa2-nx): whole captures outside the chain (Begin*Vertices draws), under the lock too
   uint64_t narrowed = 0, narrowed_bytes = 0;  // blur-nx (2026-11-13, #13): of those, narrowed, and the bytes they copied
@@ -1781,18 +1865,16 @@ void CensusNote(std::atomic<uint64_t> (&set)[4], std::atomic<uint32_t> &more, ui
 // __aarch64_read_tp, at every draw). A census: two threads drawing in turn only note more often.
 u32 g_note_last_device = 0;
 void NoteDrawerSlow(u32 device_va);
+void NoteDrawerHot(u32 device_va);  // (A/B 714, after DrawHot)
 // ssasr-nx (2026-11-27, batch 5 H17): the census's same-device test inline at the draw (a call at every draw before:
 // 0.03-0.04 ms a frame), the rest out of line.
-[[gnu::always_inline]] inline void NoteDrawer(u32 device_va) {
-  if (::ssasr::host50::On(22) && g_note_last_device == device_va)
-    return;
-  NoteDrawerSlow(device_va);
-}
+[[gnu::always_inline]] inline void NoteDrawer(u32 device_va);  // (after DrawHot: A/B 714)
 void NoteDrawerSlow(u32 device_va) {
   if (::ssasr::host50::On(22)) {
     if (g_note_last_device == device_va)
       return;
     g_note_last_device = device_va;
+    NoteDrawerHot(device_va);  // renut-ultimate (A/B 714): the draw line's copy
     static thread_local char tag;  // (its address: one per thread; read only when the device changes)
     CensusNote(g_census_threads, g_census_more_threads, uint64_t(reinterpret_cast<uintptr_t>(&tag)));
     CensusNote(g_census_devices, g_census_more_devices, device_va);
@@ -1896,6 +1978,53 @@ bool DeltasVerifyOn() {
   });
 }
 
+// Port 834 (pes13-nx): see pes13_renut_unmarked_vs_groups. Under g_delta.mutex (CaptureDelta's callers, and ClearPending's
+// with the deltas on). One device, the last seen; another starts again with all its groups marked.
+struct UnmarkedGroups {
+  uint64_t vs = 0, ps = 0;
+  const void *device = nullptr;
+  uint64_t caught = 0;
+  alignas(64) u8 seen[renut::gpu::unmarked::kSeenBytes];
+};
+UnmarkedGroups g_unmarked;
+bool UnmarkedInitOnce() {  // renut-ultimate (A/B 710): MarkUnmarkedGroups' masks read once, as it read them
+  static const bool init = [] {
+    renut::gpu::unmarked::ParseMask(REXCVAR_GET(pes13_renut_unmarked_vs_groups).c_str(), g_unmarked.vs);
+    renut::gpu::unmarked::ParseMask(REXCVAR_GET(pes13_renut_unmarked_ps_groups).c_str(), g_unmarked.ps);
+    if (g_unmarked.vs | g_unmarked.ps)
+      RGPU_INFO("[renut] unmarked float constant groups compared at each capture: vertex {:016X}, pixel {:016X} "
+                "(pes13_renut_unmarked_vs_groups / _ps_groups)", g_unmarked.vs, g_unmarked.ps);
+    return true;
+  }();
+  return init;
+}
+bool UnmarkedAnyLatched() { return UnmarkedInitOnce() && (g_unmarked.vs | g_unmarked.ps) != 0; }
+void MarkUnmarkedGroups(d3d::Device *device) {
+  (void)UnmarkedInitOnce();
+  if (!(g_unmarked.vs | g_unmarked.ps)) [[likely]]
+    return;
+  const u8 *region = reinterpret_cast<const u8 *>(device) + kDeltaVertexF;
+  if (g_unmarked.device != device) {
+    g_unmarked.device = device;
+    std::memcpy(g_unmarked.seen, region, sizeof(g_unmarked.seen));
+    device->m_Pending[0] = u64(device->m_Pending[0]) | g_unmarked.vs;
+    device->m_Pending[1] = u64(device->m_Pending[1]) | g_unmarked.ps;
+    return;
+  }
+  for (u32 stage = 0; stage < 2; ++stage) {
+    const uint64_t changed = renut::gpu::unmarked::CompareGroups(
+        stage ? g_unmarked.ps : g_unmarked.vs, g_unmarked.seen + stage * renut::gpu::unmarked::kStageBytes,
+        region + stage * renut::gpu::unmarked::kStageBytes);
+    if (changed) {
+      const uint64_t was = uint64_t(device->m_Pending[stage]);
+      device->m_Pending[stage] = u64(was | changed);
+      if ((changed & ~was) && g_unmarked.caught++ < 4) [[unlikely]]
+        RGPU_INFO("[renut] unmarked float constant groups changed with no dirty mark: {} {:016X}, marked "
+                  "(pes13_renut_unmarked_vs_groups)", stage ? "pixel" : "vertex", changed & ~was);
+    }
+  }
+}
+
 // The original draw calls consume the device's dirty masks as they write
 // their packets; a snapshot taken after this has them clear, as the command
 // buffer ops' do.
@@ -1903,6 +2032,7 @@ void ClearPending(d3d::Device *device, u32 device_va) {
   // banjo-nx (from sa2-nx) (banjo_renut_snapshot_deltas): the dirty constant groups a whole capture consumes go with the chain's next
   // delta (its callers hold g_delta.mutex when the deltas are on).
   if (device == g_delta.device.load(std::memory_order_relaxed)) {
+    MarkUnmarkedGroups(device);  // port 834 (pes13-nx)
     g_delta.vs |= uint64_t(device->m_Pending[0]);
     g_delta.ps |= uint64_t(device->m_Pending[1]);
   }
@@ -2437,7 +2567,7 @@ void FlushHeldTwin() {
 }
 
 // QueueDraw's capture (made under the chain's lock): true when it was taken (held, or queued with the held one).
-bool TakeTwinCapture(u32 device_va, const DrawCall &call, DrawCapture *capture) {
+bool TwinOnLatched() {  // renut-ultimate (A/B 713): TakeTwinCapture's switch, latched as it latched it
   static std::atomic<int8_t> on_latched{0};  // ssasr-nx (loads batch L107): its guard was 6 samples in loadsA
   const bool on = LatchedSwitch(on_latched, [] {
     // ssasr-nx (2026-11-27, the thread batch T9): with staging no capture is held (below), so the hook is not set
@@ -2447,7 +2577,10 @@ bool TakeTwinCapture(u32 device_va, const DrawCall &call, DrawCapture *capture) 
       render_thread::SetBeforePushHook2(&FlushHeldTwin, &g_twin_holding);  // (A/B 611: armed while a draw is held)
     return v;
   });
-  if (!on)
+  return on;
+}
+bool TakeTwinCapture(u32 device_va, const DrawCall &call, DrawCapture *capture) {
+  if (!TwinOnLatched())
     return false;
   // ssasr-nx (2026-11-27, the thread batch T1): a staged capture is not held (the pair's item has no finish on the
   // submit worker); it goes as an unpaired draw, the way a draw no twin follows goes. (No draw of this race is ever
@@ -2747,13 +2880,42 @@ struct alignas(64) DrawHot {
   bool delta_prefetch = false;  // DeltaPrefetchOn()
   bool h9 = false;              // ssasr_host50 H9
   bool verify = false;          // ssasr_renut_host50_verify
+  bool inline_ok = false;       // renut-ultimate (2026-12-18): on && fast15, for the inline first looks (716, 749)
   int32_t mark_check = 0;       // MarkCheckEvery()
   u32 marked_deltas = 0;        // the sparse check's count (g_marked_deltas, on the line)
   std::atomic<u32> binding_gen{0};  // NoteDrawBindingsChanged (with g_last_binding_gen)
-  u32 cached_vs = 0, cached_id = 0, cached_gen = ~0u;  // H9's kept answer (QueueDraw)
+  // H9's kept answers (QueueDraw): entry 0 alone as before, or all four with renut_binding_cache4 (A/B 700). Every
+  // entry is the answer for cached_gen: a new generation empties them all first (vs 0 answers 0, as LastBindingOf).
+  u32 cached_vs[4] = {}, cached_id[4] = {};
+  u32 cached_gen = ~0u;
   bool stack_fast = false;      // renut_stack_headers_fast (A/B 609): #17, the stack's mode, not 215's off half
+  bool bind4 = false;           // renut_binding_cache4, less A/B 700's off half
+  uint8_t bind_next = 0;        // bits 0-1: the entry the next answer replaces; bits 2-3: the last one found (bind4)
+  bool note_fast = false;       // renut_drawer_note_hot (A/B 714) and host50 #22: NoteDrawer's look here
+  u32 note_last = 0;            // (A/B 714) NoteDrawer's last device, kept beside g_note_last_device
 };
+static_assert(sizeof(DrawHot) == 64, "the draw's switches stay on one line");
 DrawHot g_draw_hot;
+// renut-ultimate (2026-12-18, A/B 714): NoteDrawer's look from the draw line (host50 #22 and the last device there,
+// kept beside g_note_last_device), else as before.
+void NoteDrawerHot(u32 device_va) { std::atomic_ref<u32>(g_draw_hot.note_last).store(device_va, std::memory_order_relaxed); }
+[[gnu::always_inline]] inline void NoteDrawer(u32 device_va) {
+  if (g_draw_hot.note_fast) {
+    if (std::atomic_ref<u32>(g_draw_hot.note_last).load(std::memory_order_relaxed) == device_va)
+      return;
+  } else if (::ssasr::host50::On(22) && g_note_last_device == device_va) {
+    return;
+  }
+  NoteDrawerSlow(device_va);
+}
+// renut-ultimate (2026-12-18, Katamari's draw thread: LastBindingOf 0.068 ms a frame of 2.47 of host code on
+// gameplay, half of it on its table's acquire loads; H9 kept one answer, and Katamari's draws alternate between a few
+// vertex shaders): four answers kept, each for the bindings' generation they were found in. The same answer as a
+// lookup (a lookup's answer changes only with a generation, which empties them). Off: one, as before. In-run A/B 700.
+REXCVAR_DEFINE_BOOL(renut_binding_cache4, true, "Renut",
+                    "Renut's renderer: the draw keeps the binding answers of its last four vertex shaders (one before) "
+                    "until the bindings change. Exact. In-run A/B 700")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // pgr4-nx (2026-12-11, the main game thread's host code; renut_stack_headers_fast, A/B 609): CaptureStackHeaders at
 // every draw read ssasr_host50's #17 (its latch and item lines), the stack mode's latch and the A/B word (215's half),
 // each a line of its own (0.56 % of e153's main thread, most of it those three loads), to find that none of the five
@@ -2768,6 +2930,44 @@ bool StackHeadersFastKey() {
   static const bool on = REXCVAR_GET(renut_stack_headers_fast);
   return on;
 }
+// renut-ultimate (2026-12-18, Katamari's draw thread, its host code; each exact, each its in-run A/B):
+// 706 the chain's first line asked for writing at QueueDraw's start, so the lock's exclusive fetch overlaps the hooks'
+//     looks before it (a hint); 707 a capture's vertex and index storage asked for writing before their copies (a hint);
+// 708 the chain lock's host50 #13 from the lock (ChainMutex::fast_); 710-713, 715, 716 the switches named on the
+// chain's line (DeltaChain); 714 NoteDrawer's look on the draw line. All set here, once a frame.
+REXCVAR_DEFINE_BOOL(renut_chain_line_ahead, true, "Renut",
+                    "Renut's renderer: a draw asks for the delta chain's line for writing as it starts. A hint. In-run "
+                    "A/B 706")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_capture_copy_ahead, true, "Renut",
+                    "Renut's renderer: a draw's copied vertices and indices: the capture's storage asked for writing "
+                    "before the copy. A hint. In-run A/B 707")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_chain_mutex_latched, true, "Renut",
+                    "Renut's renderer: the delta chain's lock keeps its kind (host50 #13) itself. Exact. In-run A/B 708")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_chain_line_switches, true, "Renut",
+                    "Renut's renderer: the draw's unmarked-groups, staging, layout guard, tile twin, deltas and ready "
+                    "callbacks switches read from the delta chain's line. Exact. In-run A/B 710-713, 715, 716")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_host_round2, true, "Renut",
+                    "Renut's renderer: the draw thread's second round of host-code changes, the ones kept after the hub "
+                    "split (724, 726, 728, 730, 732, 733; each exact, each its in-run A/B): switches and bytes from lines "
+                    "a draw reads anyway. Off: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_host_round3, true, "Renut",
+                    "Renut's renderer: the draw thread's third round of host-code changes (each exact, each its own "
+                    "in-run A/B 735-749): grouped setter writes, switches from lines a draw reads anyway, the kernel "
+                    "fast paths' table. Off: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_host_round4, true, "Renut",
+                    "Renut's renderer: the draw thread's fourth round of host-code changes, the ones kept after the hub "
+                    "split (753, 758; each its in-run A/B): a Begin*Vertices draw's index storage asked for before its "
+                    "copy, the setter and refcount lists' lines asked for once a line. Hints. Off: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_drawer_note_hot, true, "Renut",
+                    "Renut's renderer: the drawer census's last device kept on the draw line. Exact. In-run A/B 714")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 [[gnu::cold, gnu::noinline]] void RefreshDrawHot() {
   namespace h50 = ::ssasr::host50;
   static const bool key = REXCVAR_GET(renut_draw_hot_line);
@@ -2780,6 +2980,65 @@ bool StackHeadersFastKey() {
   h.h9 = h50::On(h50::H(9));
   h.verify = h50::VerifyOn();
   h.mark_check = h50::MarkCheckEvery();
+  h.inline_ok = h.on && h.fast15;
+  static const bool bind4_key = REXCVAR_GET(renut_binding_cache4);
+  h.bind4 = bind4_key && !banjo::renut_gpu::H30AbOff(banjo::renut_gpu::g_ab_off_plain, 700);
+  {  // renut-ultimate (2026-12-18): 706-716
+    const int ab = banjo::renut_gpu::g_ab_off_plain;
+    static const bool ahead_key = REXCVAR_GET(renut_chain_line_ahead), copy_key = REXCVAR_GET(renut_capture_copy_ahead),
+                      mutex_key = REXCVAR_GET(renut_chain_mutex_latched), line_key = REXCVAR_GET(renut_chain_line_switches),
+                      note_key = REXCVAR_GET(renut_drawer_note_hot);
+    g_host_round.chain_ahead = ahead_key && !::banjo::renut_gpu::H30AbOff(ab, 706);
+    g_host_round.copy_ahead = copy_key && !::banjo::renut_gpu::H30AbOff(ab, 707);
+    static const bool probes_key = REXCVAR_GET(renut_binding_probes_relaxed);
+    g_host_round.probes_relaxed = probes_key && !::banjo::renut_gpu::H30AbOff(ab, 705);
+    const bool fast13 = mutex_key && !::banjo::renut_gpu::H30AbOff(ab, 708) && h50::On(13);
+    g_delta.mutex.fast_.store(fast13, std::memory_order_relaxed);
+    g_deferred_mutex.fast_.store(fast13, std::memory_order_relaxed);
+    DeltaChain &c = g_delta;
+    c.skip_unmarked.store(line_key && !::banjo::renut_gpu::H30AbOff(ab, 710) && !UnmarkedAnyLatched() ? 1 : 0, std::memory_order_relaxed);
+    c.staging.store(line_key && !::banjo::renut_gpu::H30AbOff(ab, 711) ? int8_t(StagingOn() ? 1 : 0) : int8_t(-1), std::memory_order_relaxed);
+    // (the guard set up and then retired: a guard not set up yet starts at the first capture)
+    c.skip_guard.store(line_key && !::banjo::renut_gpu::H30AbOff(ab, 712) && c.guard_ready && g_layout_guard.period == 0 ? 1 : 0,
+                       std::memory_order_relaxed);
+    c.skip_twin.store(line_key && !::banjo::renut_gpu::H30AbOff(ab, 713) && !TwinOnLatched() ? 1 : 0, std::memory_order_relaxed);
+    c.deltas_on.store(line_key && !::banjo::renut_gpu::H30AbOff(ab, 715) ? int8_t(DeltasOn() ? 1 : 0) : int8_t(-1), std::memory_order_relaxed);
+    c.ready_inline.store(line_key && !::banjo::renut_gpu::H30AbOff(ab, 716) && h.on && h.fast15 ? 1 : 0, std::memory_order_relaxed);
+    h.note_fast = note_key && !::banjo::renut_gpu::H30AbOff(ab, 714) && h50::On(22);
+    // renut-ultimate (2026-12-18): the second round, 720-734 (one key, an A/B number each)
+    static const bool r2 = REXCVAR_GET(renut_host_round2);
+    HostRoundFlags &r = g_host_round;
+    r.binding_known = r2 && !::banjo::renut_gpu::H30AbOff(ab, 724) ? BindingSwitchesNow() : int8_t(-1);
+    r.marks_slot = r2 && !::banjo::renut_gpu::H30AbOff(ab, 726);
+    r.tags_off = r2 && !::banjo::renut_gpu::H30AbOff(ab, 728) && !native::g_tags_narrow;
+    r.stack_first = r2 && !::banjo::renut_gpu::H30AbOff(ab, 730);
+    r.dev_from_line = r2 && !::banjo::renut_gpu::H30AbOff(ab, 732);
+    r.cap_line = r2 && !::banjo::renut_gpu::H30AbOff(ab, 733);
+    // renut-ultimate (2026-12-18): the third round, 735-749
+    static const bool r3 = REXCVAR_GET(renut_host_round3);
+    r.dev_capture = r3 && !::banjo::renut_gpu::H30AbOff(ab, 737);
+    r.measure_line = r3 && !::banjo::renut_gpu::H30AbOff(ab, 738);
+    r.measure_skip = ab == 245;
+    r.fresh_line = r3 && !::banjo::renut_gpu::H30AbOff(ab, 739);
+    r.binding_reset = BindingResetOn();
+    r.n15_line = r3 && !::banjo::renut_gpu::H30AbOff(ab, 747);
+    r.n15 = h50::On(h50::N(15));
+    r.lazy_resize = r3 && !::banjo::renut_gpu::H30AbOff(ab, 748);
+    r.inline_rc = r3 && !::banjo::renut_gpu::H30AbOff(ab, 749);
+    native::g_setter_hot.round3 = uint8_t((r3 && !::banjo::renut_gpu::H30AbOff(ab, 735) ? native::kRound3Blend : 0) |
+                                          (r3 && !::banjo::renut_gpu::H30AbOff(ab, 736) ? native::kRound3SsFilter : 0) |
+                                          (r3 && !::banjo::renut_gpu::H30AbOff(ab, 740) ? native::kRound3Viewport : 0) |
+                                          (r3 && !::banjo::renut_gpu::H30AbOff(ab, 741) ? native::kRound3Scissor : 0) |
+                                          (r3 && !::banjo::renut_gpu::H30AbOff(ab, 742) ? native::kRound3SurfaceInfo : 0) |
+                                          (r3 && !::banjo::renut_gpu::H30AbOff(ab, 743) ? native::kRound3Predication : 0) |
+                                          (r3 && !::banjo::renut_gpu::H30AbOff(ab, 744) ? native::kRound3StreamWords : 0));
+    rex::kernel::g_kernel_fast.off.store((r3 ? 0u : 3u) | (::banjo::renut_gpu::H30AbOff(ab, 745) ? 1u : 0u) | (::banjo::renut_gpu::H30AbOff(ab, 746) ? 2u : 0u),
+                                         std::memory_order_relaxed);
+    // renut-ultimate (2026-12-18): the fourth round, 750-764
+    static const bool r4 = REXCVAR_GET(renut_host_round4);
+    r.index_ahead = r4 && !::banjo::renut_gpu::H30AbOff(ab, 753);
+    native::g_setter_hot.round4 = uint8_t(r4 && !::banjo::renut_gpu::H30AbOff(ab, 758) ? native::kRound4ListLines : 0);
+  }
   render_thread::RefreshPushHot();  // pgr4-nx (2026-12-11, A/B 611): the push's line, at the same time
   h.stack_fast = StackHeadersFastKey() && banjo::renut_gpu::g_ab_off_plain != 609 && h50::On(17) &&
                  StackHeaderModeNow() == 2 && banjo::renut_gpu::g_ab_off_plain != 215;
@@ -3176,13 +3435,17 @@ inline uint64_t ChangedGroups(uint64_t dirty, const u8 *bytes, const u8 *shadow,
   }
   DeltaChain &c = g_delta;
   const bool neon = NeonCompareOn();
-  uint64_t &marks = DeltaMarksOf(device_va);
+  // renut-ultimate (A/B 726): the drawing device's touch slot from the setter line (PlaceDeltaShadow's, cleared when a
+  // device is made at its address), not the touch map's lookup: the same slot.
+  const native::SetterHot &sh = native::g_setter_hot;
+  uint64_t &marks = g_host_round.marks_slot && device_va && device_va == sh.dev_va ? native::g_touch[sh.dev_slot].chunks
+                                                                                  : DeltaMarksOf(device_va);
   const uint64_t touched = marks & kReadTouchBits;
   marks = 0;
   const uint64_t tag_states = uint64_t(device->m_Pending[2]), tag_fetch = uint64_t(device->m_Pending[3]),
                  tag_misc = uint64_t(device->m_Pending[4]);
-  const uint64_t tagged = (native::TagChunks(tag_states, tag_fetch, tag_misc) & kReadTouchBits) |
-                          OwnDeclarationBits(bytes, device_va);  // port 601
+  const uint64_t tagged = (native::TagChunks(tag_states, tag_fetch, tag_misc, g_host_round.tags_off) & kReadTouchBits) |
+                          OwnDeclarationBits(bytes, device_va);  // port 601; renut-ultimate (A/B 728): tags_off
   const uint64_t vs = c.vs | uint64_t(device->m_Pending[0]);
   const uint64_t ps = c.ps | uint64_t(device->m_Pending[1]);
   c.vs = c.ps = 0;
@@ -3235,8 +3498,8 @@ inline uint64_t ChangedGroups(uint64_t dirty, const u8 *bytes, const u8 *shadow,
   auto &out = capture->state;
   NoteGrow(kGrowMarked, out.capacity(), size);  // ssasr-nx (the malloc census)
   GrowWithRoom(out, size, 2048);
-  if (out.size() < size)
-    out.resize(size);
+  if (out.size() < size)  // renut-ultimate (A/B 748): to its capacity at once, so later deltas fill no zeros
+    out.resize(g_host_round.lazy_resize ? out.capacity() : size);
   u8 *const begin = out.data();
   u8 *to = begin + sizeof(DeltaHeader);
   DeltaHeader h{};
@@ -3852,7 +4115,10 @@ void LayoutGuardInit() {
 }
 
 [[gnu::hot]] DrawCapture *CaptureDelta(u32 device_va, const DrawCall &call) {
-  auto *device = GuestPtr<d3d::Device>(device_va);
+  // renut-ultimate (A/B 737): the drawing device's bytes from the setter line (the same address), not GuestPtr's base.
+  auto *device = g_host_round.dev_capture && device_va && device_va == native::g_setter_hot.dev_va
+                     ? reinterpret_cast<d3d::Device *>(native::g_setter_hot.dev_bytes)
+                     : GuestPtr<d3d::Device>(device_va);
   if (!device)
     return nullptr;
   DeltaChain &c = g_delta;
@@ -3864,7 +4130,9 @@ void LayoutGuardInit() {
     LayoutGuardInit();
     c.guard_ready = true;
   }
-  if (g_layout_guard.period != 0) {
+  if (!c.skip_unmarked.load(std::memory_order_relaxed))  // renut-ultimate (A/B 710)
+    MarkUnmarkedGroups(device);  // port 834 (pes13-nx): before the guard and the marks' readers
+  if (!c.skip_guard.load(std::memory_order_relaxed) && g_layout_guard.period != 0) {  // (A/B 712)
     const layout_guard::Result r =
         g_layout_guard.Note(device, reinterpret_cast<const u8 *>(device) + kDeltaVertexF,
                             c.vs | uint64_t(device->m_Pending[0]), c.ps | uint64_t(device->m_Pending[1]));
@@ -3891,9 +4159,10 @@ void LayoutGuardInit() {
   // ssasr-nx (2026-11-28, the heavy scenes' host top 10): with Blur's fix off (the defaults) the call only cleared the
   // count (60 ns a draw on the console): done here, the call skipped. The same set either way.
   static int stack_mode = 0;
-  if (!stack_mode) [[unlikely]]
-    stack_mode = StackHeaderModeNow();
-  if (g_draw_hot.stack_fast) {
+  const bool stack_fast = g_draw_hot.stack_fast;
+  if (!(stack_fast && g_host_round.stack_first) && !stack_mode) [[unlikely]]  // renut-ultimate (A/B 730): not read
+    stack_mode = StackHeaderModeNow();                                     // on the fast path, which never uses it
+  if (stack_fast) {
     // pgr4-nx (2026-12-11, A/B 609): CaptureStackHeaders' mode 2 test (a guest stack address: 0x7xxxxxxx), its
     // switches from the draw's line
     u32 w[5];
@@ -3910,7 +4179,8 @@ void LayoutGuardInit() {
     capture->stack_headers.count = 0;
   else
     CaptureStackHeaders(bytes, capture->stack_headers);  // blur-nx (2026-11-10, port 76; its key 215)
-  const bool staging = StagingOn();  // ssasr-nx (2026-11-27, the thread batch T1): the submit worker owns the shadow
+  const int8_t staging_line = c.staging.load(std::memory_order_relaxed);  // renut-ultimate (A/B 711)
+  const bool staging = staging_line >= 0 ? staging_line > 0 : StagingOn();  // ssasr-nx (the thread batch T1): the submit worker owns the shadow
   if (rebase) {
     // The chain's first draw (or a frame's): the whole device, which the render thread takes as its own.
     for (auto &mask : device->m_Pending)
@@ -4088,6 +4358,7 @@ void ForgetSnapshotDeltas(const void *device) {
   std::lock_guard lock(g_delta.mutex);
   g_delta.device.store(nullptr, std::memory_order_relaxed);
   g_layout_guard.Restart(device);  // port 391: the masks went to a command buffer, which the guard does not see
+  g_delta.skip_guard.store(0, std::memory_order_relaxed);  // renut-ultimate (A/B 712): looked at again
 }
 
 std::string SnapshotDeltaReport() {
@@ -4254,10 +4525,12 @@ REXCVAR_DEFINE_INT32(renut_ring_backlog_cap, 0, "Renut",
 // game threads may draw: each reads the same value.
 uint64_t g_backlog_cap = ~uint64_t(0);
 [[gnu::hot]] void QueueDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes) {
+  if (g_host_round.chain_ahead)  // renut-ultimate (A/B 706): the lock's line, for writing, while the looks below run
+    __builtin_prefetch(&g_delta, 1);
   {
-    uint64_t cap = g_backlog_cap;
+    uint64_t cap = g_host_round.cap_line ? g_host_round.cap : g_backlog_cap;  // renut-ultimate (A/B 733)
     if (cap == ~uint64_t(0)) [[unlikely]]
-      cap = g_backlog_cap = uint64_t(REXCVAR_GET(renut_ring_backlog_cap));
+      cap = g_host_round.cap = g_backlog_cap = uint64_t(REXCVAR_GET(renut_ring_backlog_cap));
     static u32 tick = 0;  // (several game threads may draw: a lost count only moves the look)
     if (cap && (++tick & 31u) == 0 && banjo::renut_gpu::g_ab_off_plain != 518 && render_thread::Backlog() > cap)
       WaitForBacklog(cap);
@@ -4285,7 +4558,9 @@ uint64_t g_backlog_cap = ~uint64_t(0);
       }
     }
   } h50_scope{h50::CensusOn() ? h50::Ticks() : 0};
-  const bool deltas = DeltasOn();  // bangaio-nx (2026-10-29, ARM): its static's guard read once, not three times
+  // renut-ultimate (A/B 715): the chain line's copy, else the latch's line.
+  const int8_t deltas_line = g_delta.deltas_on.load(std::memory_order_relaxed);
+  const bool deltas = deltas_line >= 0 ? deltas_line > 0 : DeltasOn();  // bangaio-nx (2026-10-29, ARM): read once
   // pgr4-nx (2026-12-10, the game thread's host code): the marked chain's early return here, not in the call (with the
   // marks on, PrefetchDeltaLines only returned: 0.6 % of the main game thread for the call and its device lookup).
   // pgr4-nx (2026-12-11, A/B 606): the draw's switches from one line (DrawHot), the prefetch's after the marked test.
@@ -4298,7 +4573,10 @@ uint64_t g_backlog_cap = ~uint64_t(0);
   if (!((hot.on ? hot.fast15 : h50::On(15) && HookFastPathsOn()) && RecordedVerticesNoneFor(device_va) &&
         DeferredOf(device_va).load(std::memory_order_relaxed) == 0))  // (see FlushDeferredVertices)
     FlushDeferredVertices(device_va);
-  RunReadyCallbacks();
+  // renut-ultimate (A/B 716): RunReadyCallbacks' own first look (the hooks' fast paths on, nothing waiting), here: the
+  // fast paths' switch from the draw line (hot.fast15 holds it), the count from its own line.
+  if (!(g_delta.ready_inline.load(std::memory_order_relaxed) && CallbacksWaitingNone()))
+    RunReadyCallbacks();
   // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_snapshot_deltas): made and queued under the chain's lock.
   std::unique_lock<ChainMutex> chain;
   if (deltas)
@@ -4322,14 +4600,22 @@ uint64_t g_backlog_cap = ~uint64_t(0);
   if (call.up_vertices) {
     NoteGrow(kGrowUpVertices, capture->vertices.capacity(), up_vertex_bytes);  // ssasr-nx (the malloc census)
     GrowWithRoom(capture->vertices, up_vertex_bytes, 1024);
+    if (g_host_round.copy_ahead)  // renut-ultimate (A/B 707)
+      PrefetchLinesForWrite(capture->vertices.data(), up_vertex_bytes);
     capture->vertices.assign(call.up_vertices, call.up_vertices + up_vertex_bytes);
   }
   if (call.up_indices) {
     NoteGrow(kGrowUpIndices, capture->indices.capacity(), up_index_bytes);
     GrowWithRoom(capture->indices, up_index_bytes, 1024);
+    if (g_host_round.copy_ahead && capture->indices.capacity() >= up_index_bytes)  // renut-ultimate (A/B 707)
+      PrefetchLinesForWrite(capture->indices.data(), up_index_bytes);
     capture->indices.assign(call.up_indices, call.up_indices + up_index_bytes);
   }
-  if (const auto *guest_device = GuestPtr<const u8>(device_va)) {
+  // renut-ultimate (A/B 732): the drawing device's bytes from the setter line (the same address), not GuestPtr's base.
+  const native::SetterHot &sh = native::g_setter_hot;
+  const u8 *const device_bytes = g_host_round.dev_from_line && device_va && device_va == sh.dev_va
+                                     ? sh.dev_bytes : GuestPtr<const u8>(device_va);
+  if (const auto *guest_device = device_bytes) {
     u32 vs_word;
     std::memcpy(&vs_word, guest_device + d3d::kDeviceOffsetVertexShader, 4);
     // ssasr-nx (2026-11-27, batch 5 H9): the answer kept for the vertex shader of the draw before while no binding
@@ -4343,13 +4629,36 @@ uint64_t g_backlog_cap = ~uint64_t(0);
       DrawHot &h = g_draw_hot;
       if (h.h9) {
         const u32 gen = h.binding_gen.load(std::memory_order_relaxed);
-        if (vs != h.cached_vs || gen != h.cached_gen) {
-          std::atomic_thread_fence(std::memory_order_acquire);
-          h.cached_id = LastBindingOf(vs);
-          h.cached_vs = vs;
+        if (gen != h.cached_gen) [[unlikely]] {  // renut-ultimate (A/B 700): every kept answer is of the old bindings
+          for (u32 k = 0; k < 4; ++k)
+            h.cached_vs[k] = h.cached_id[k] = 0;
           h.cached_gen = gen;
+          h.bind_next = 0;
         }
-        capture->binding = h.cached_id;
+        u32 k = 0;
+        if (h.bind4) {
+          // (the last one found first: a draw's vertex shader is mostly its last draw's)
+          k = (h.bind_next >> 2) & 3u;
+          if (h.cached_vs[k] != vs) {
+            k = 0;
+            while (k < 4 && h.cached_vs[k] != vs)
+              ++k;
+          }
+          if (k < 4) {
+            h.bind_next = uint8_t((h.bind_next & 3u) | (k << 2));
+          } else {
+            k = h.bind_next & 3u;
+            h.bind_next = uint8_t(((k + 1) & 3u) | (k << 2));
+            std::atomic_thread_fence(std::memory_order_acquire);
+            h.cached_id[k] = LastBindingOfProbes(vs, g_host_round.probes_relaxed, g_host_round.binding_known, true);  // (705, 724)
+            h.cached_vs[k] = vs;
+          }
+        } else if (vs != h.cached_vs[0]) {
+          std::atomic_thread_fence(std::memory_order_acquire);
+          h.cached_id[0] = LastBindingOfProbes(vs, g_host_round.probes_relaxed, g_host_round.binding_known, true);  // (705, 724)
+          h.cached_vs[0] = vs;
+        }
+        capture->binding = h.cached_id[k];
       } else {
         capture->binding = LastBindingOf(vs);
       }
@@ -4371,9 +4680,9 @@ uint64_t g_backlog_cap = ~uint64_t(0);
   }
   // banjo-nx (2026-11-23, banjo_renut_tile_twin_merge): an upper tile's tessellated draw held for its twin, or queued
   // with the one held (a draw of the chain only: under its lock, in its order).
-  if (deltas && !cross && TakeTwinCapture(device_va, call, capture))
+  if (deltas && !cross && !g_delta.skip_twin.load(std::memory_order_relaxed) && TakeTwinCapture(device_va, call, capture))
     return;
-  if (::ssasr::host50::On(::ssasr::host50::N(15)))
+  if (g_host_round.n15_line ? g_host_round.n15 : ::ssasr::host50::On(::ssasr::host50::N(15)))  // (A/B 747)
     QueueWholeOrDelta(capture);
   else
     QueueCapture(capture);
@@ -4490,9 +4799,14 @@ void FlushDeferredVertices(u32 device_va) {
   }
   NoteGrow(kGrowDeferred, deferred.capture->vertices.capacity(), deferred.bytes);  // ssasr-nx (the malloc census)
   GrowWithRoom(deferred.capture->vertices, deferred.bytes, 8192);
+  if (g_host_round.copy_ahead)  // renut-ultimate (A/B 707)
+    PrefetchLinesForWrite(deferred.capture->vertices.data(), deferred.bytes);
   deferred.capture->vertices.assign(deferred.scratch, deferred.scratch + deferred.bytes);
-  if (deferred.index_scratch && deferred.index_bytes)
+  if (deferred.index_scratch && deferred.index_bytes) {
+    if (g_host_round.index_ahead && deferred.capture->indices.capacity() >= deferred.index_bytes)  // (A/B 753)
+      PrefetchLinesForWrite(deferred.capture->indices.data(), deferred.index_bytes);
     deferred.capture->indices.assign(deferred.index_scratch, deferred.index_scratch + deferred.index_bytes);
+  }
   // blur-nx (2026-11-13, #52's census): the vertex bytes the flush copies (a scratch ring could leave them in place).
   // ssasr-nx (2026-11-27, batch 5 H38): a census: a load and a store (the A57 has no LSE: a fetch_add is an exclusive
   // pair); a lost count between two threads is a census's error.
@@ -4507,8 +4821,14 @@ void FlushDeferredVertices(u32 device_va) {
 
 void QueueClear(u32 device_va, u32 flags, const ClearRect *rect, const float color[4], float depth,
                 u32 stencil) {
-  FlushDeferredVertices(device_va);
-  RunReadyCallbacks();
+  {  // renut-ultimate (2026-12-18, A/B 749): QueueDraw's inline first looks of the two hooks' fast paths
+    const DrawHot &hot = DrawHotNow();
+    if (!(g_host_round.inline_rc && hot.inline_ok && RecordedVerticesNoneFor(device_va) &&
+          DeferredOf(device_va).load(std::memory_order_relaxed) == 0))
+      FlushDeferredVertices(device_va);
+    if (!(g_host_round.inline_rc && g_delta.ready_inline.load(std::memory_order_relaxed) && CallbacksWaitingNone()))
+      RunReadyCallbacks();
+  }
   const auto *device = GuestPtr<const u8>(device_va);
   if (!device)
     return;
@@ -4532,14 +4852,183 @@ void QueueClear(u32 device_va, u32 flags, const ClearRect *rect, const float col
   });
 }
 
+// Port 796 (renut-ultimate, 2026-12-15, Beautiful Katamari's GPU at 4x MSAA): a resolve that clears after it (flags 0x100 colour,
+// 0x200 depth and stencil) has its clear held back while the resolves after it read rects it does not clear. Katamari resolves its
+// 1280x720 4x target in four 320-pixel strips, each strip's depth (no clear) and then its colour clearing both: every strip's depth
+// read came after the strip before was cleared, and the renderer decompressed the whole multisampled depth again
+// (dkCmdBufResolveDepthValues): 8 a frame, the depth resolves 5.3 ms of a 19.8 ms frame against 1.3 with MSAA off. Held, the
+// strips are resolved first and the clears made after, each into its own rect with its own values and the targets it would have
+// cleared (captured with it), in the same order. A held clear goes in before anything else is queued: a resolve whose rect is not
+// apart from every held one, or has none, and every other push (render_thread's third before-push hook). A resolve reads its own
+// rect and a clear writes its own, so with the rects apart nothing reads another order: the same bits.
+REXCVAR_DEFINE_BOOL(renut_resolve_clears_held, true, "Renut",
+                    "Port 796: a resolve's clear after it is made after the next resolves when they read other rects of "
+                    "the targets (strips of a tiled frame): a multisampled depth target is decompressed once instead of "
+                    "once a strip. Anything else first queues the held clears. Same pixels")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 797 (renut-ultimate, 2026-12-15, Katamari's GPU at 4x MSAA): the held clears joined as the held resolves are: strips next
+// to each other with the same targets, flags, values and stack headers are one clear of their union (Katamari's four strips are
+// then a whole-target clear, which the GPU makes from its compression and renut_clear_repeat can leave out). The same values in
+// the same pixels. In-run A/B 622. OFF by default: on the console (2026-12-17, Beautiful Katamari at 4x MSAA, normal clocks, the A/B
+// over one demo run) the GPU took 20.68 ms a frame with the joins and 20.47 without (+0.2 ms; the median of 3 windows +0.17).
+REXCVAR_DEFINE_BOOL(renut_resolve_clear_joins, false, "Renut",
+                    "Port 797, with renut_resolve_clears_held: held clears of strips side by side with the same targets and "
+                    "values are made as one clear (a tiled frame's strips: one whole-target clear). Same pixels. Off by "
+                    "default: Katamari's GPU was not faster with it (+0.2 ms a frame)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_resolve_joins, true, "Renut",
+                    "Port 796, with renut_resolve_clears_held: the resolves that pass held clears are held too, and strips of "
+                    "one source into one texture side by side are resolved as one (Katamari: 2 colour resolves a frame through "
+                    "the copy engine instead of 8). Same pixels. Off: each resolve as it comes")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+namespace {
+constexpr u32 kMostHeldClears = 16;
+struct HeldClears {
+  u32 device_va = 0;
+  u32 count = 0;
+  DrawCapture *args[kMostHeldClears]{};
+  // Port 796, second form: the resolves that passed are held too, and a strip next to a held one of the same source, flags and
+  // destination (its offset the same) is joined to it: one resolve of the union, the same pixels.
+  u32 copies = 0;
+  DrawCapture *copy[kMostHeldClears]{};
+};
+std::mutex g_held_clears_mutex;
+HeldClears g_held_clears;                       // under g_held_clears_mutex
+std::atomic<bool> g_held_clears_armed{false};   // a clear is held (the hook's check without the lock)
+thread_local bool t_held_clears_push = false;   // this thread pushes a held clear or a resolve that may pass them
+std::atomic<uint64_t> g_resolve_clears_held{0}, g_resolve_clears_passed{0}, g_resolve_clear_flushes{0}, g_resolves_joined{0},
+    g_resolve_clears_joined{0};
+
+// The render thread's item of a resolve (or, without a destination, of its clear alone).
+void PushResolve(DrawCapture *args) {
+  render_thread::Queue([args] {
+    SetReplayStackHeaders(args->stack_headers.count ? &args->stack_headers : nullptr);
+    ResolveTargetsLocked(args->resolve_targets, args->flags, args->has_rect ? &args->rect : nullptr,
+                         args->dest_texture_va, args->has_dest_format ? &args->dest_format : nullptr,
+                         args->dest_x, args->dest_y, args->dest_level, args->dest_slice,
+                         args->has_color ? args->color : nullptr, args->depth, args->stencil);
+    SetReplayStackHeaders(nullptr);
+    g_capture_pool.Give(args, true);
+  });
+}
+
+bool JoinClear(DrawCapture &held, const DrawCapture &next);  // port 797 (below)
+
+// The held clears queued, in their order (render_thread's third before-push hook, and below).
+void FlushHeldClears() {
+  if (!g_held_clears_armed.load(std::memory_order_relaxed) || t_held_clears_push)
+    return;
+  std::lock_guard lock(g_held_clears_mutex);
+  HeldClears &h = g_held_clears;
+  if (!h.count && !h.copies)
+    return;
+  g_held_clears_armed.store(false, std::memory_order_release);
+  // Port 797: the held clears joined, each strip to the one before it when they are next to each other (renut_resolve_clear_joins)
+  static const bool clear_joins_key = REXCVAR_GET(renut_resolve_clear_joins);
+  u32 clears = h.count;
+  if (clear_joins_key && banjo::renut_gpu::g_ab_off_plain != 622 && h.count > 1) {
+    clears = 1;
+    for (u32 i = 1; i < h.count; ++i) {
+      if (JoinClear(*h.args[clears - 1], *h.args[i])) {
+        g_capture_pool.Give(h.args[i]);  // (this thread's give-back)
+        g_resolve_clears_joined.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        h.args[clears++] = h.args[i];
+      }
+    }
+  }
+  t_held_clears_push = true;
+  for (u32 i = 0; i < h.copies; ++i)  // the held resolves first (joined ones as one), in their order
+    PushResolve(h.copy[i]);
+  for (u32 i = 0; i < clears; ++i)
+    PushResolve(h.args[i]);
+  t_held_clears_push = false;
+  h = {};
+  g_resolve_clear_flushes.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool RectsApart(const ClearRect &a, const ClearRect &b) {
+  return a.x2 <= b.x1 || b.x2 <= a.x1 || a.y2 <= b.y1 || b.y2 <= a.y1;
+}
+
+// Port 797: the held clear 'next' joined to the held clear 'held' (both without a destination): the same targets, flags, values and
+// stack headers, its rect the next strip across or down. The union is one rect, cleared with the same values.
+bool JoinClear(DrawCapture &held, const DrawCapture &next) {
+  if (held.dest_texture_va || next.dest_texture_va || held.flags != next.flags || !held.has_rect || !next.has_rect ||
+      held.has_color != next.has_color || std::memcmp(held.color, next.color, sizeof(held.color)) != 0 ||
+      std::memcmp(&held.depth, &next.depth, sizeof(held.depth)) != 0 || held.stencil != next.stencil ||
+      std::memcmp(held.resolve_targets, next.resolve_targets, sizeof(held.resolve_targets)) != 0 ||
+      held.stack_headers.count != next.stack_headers.count ||
+      std::memcmp(&held.stack_headers, &next.stack_headers, sizeof(held.stack_headers)) != 0)
+    return false;
+  const ClearRect &a = held.rect, &b = next.rect;
+  if (b.x1 == a.x2 && b.y1 == a.y1 && b.y2 == a.y2) {
+    held.rect.x2 = b.x2;
+    return true;
+  }
+  if (b.y1 == a.y2 && b.x1 == a.x1 && b.x2 == a.x2) {
+    held.rect.y2 = b.y2;
+    return true;
+  }
+  return false;
+}
+
+// Port 796: 'next' (a resolve that passed) joined to the held resolve 'held': the same targets, flags, destination, level,
+// slice and format, its rect the next strip across or down with the same offset to the destination. The union is one rect.
+bool JoinResolve(DrawCapture &held, const DrawCapture &next) {
+  if (held.dest_texture_va != next.dest_texture_va || !held.dest_texture_va || held.flags != next.flags ||
+      held.dest_level != next.dest_level || held.dest_slice != next.dest_slice || !held.has_rect || !next.has_rect ||
+      held.has_dest_format != next.has_dest_format ||
+      (held.has_dest_format && std::memcmp(&held.dest_format, &next.dest_format, sizeof(held.dest_format)) != 0) ||
+      std::memcmp(held.resolve_targets, next.resolve_targets, sizeof(held.resolve_targets)) != 0 ||
+      held.dest_x - held.rect.x1 != next.dest_x - next.rect.x1 || held.dest_y - held.rect.y1 != next.dest_y - next.rect.y1)
+    return false;
+  const ClearRect &a = held.rect, &b = next.rect;
+  if (b.x1 == a.x2 && b.y1 == a.y1 && b.y2 == a.y2) {
+    held.rect.x2 = b.x2;
+    return true;
+  }
+  if (b.y1 == a.y2 && b.x1 == a.x1 && b.x2 == a.x2) {
+    held.rect.y2 = b.y2;
+    return true;
+  }
+  return false;
+}
+}  // namespace
+
 void QueueResolve(u32 device_va, u32 flags, const ClearRect *source_rect, u32 dest_texture_va,
                   i32 dest_x, i32 dest_y, u32 dest_level, u32 dest_slice,
                   const float clear_color[4], float clear_depth, u32 clear_stencil) {
-  FlushDeferredVertices(device_va);
-  RunReadyCallbacks();
+  {  // renut-ultimate (2026-12-18, A/B 749): QueueDraw's inline first looks of the two hooks' fast paths
+    const DrawHot &hot = DrawHotNow();
+    if (!(g_host_round.inline_rc && hot.inline_ok && RecordedVerticesNoneFor(device_va) &&
+          DeferredOf(device_va).load(std::memory_order_relaxed) == 0))
+      FlushDeferredVertices(device_va);
+    if (!(g_host_round.inline_rc && g_delta.ready_inline.load(std::memory_order_relaxed) && CallbacksWaitingNone()))
+      RunReadyCallbacks();
+  }
   const auto *device = GuestPtr<const u8>(device_va);
   if (!device)
     return;
+  // Port 796: may this resolve pass the held clears (its rect apart from all of theirs, the same device)? And may it hold its own?
+  static const bool hold_key = [] {
+    const bool on = REXCVAR_GET(renut_resolve_clears_held);
+    if (on)
+      render_thread::SetBeforePushHook3(&FlushHeldClears, &g_held_clears_armed);
+    return on;
+  }();
+  bool passes = false;
+  // (in-run A/B 620: its off half holds nothing, as before the port)
+  if (hold_key && banjo::renut_gpu::g_ab_off_plain != 620 && source_rect && source_rect->x2 > source_rect->x1 &&
+      source_rect->y2 > source_rect->y1) {
+    std::lock_guard lock(g_held_clears_mutex);
+    const HeldClears &h = g_held_clears;
+    passes = (h.count == 0 || h.device_va == device_va) && h.count < kMostHeldClears;
+    for (u32 i = 0; passes && i < h.count; ++i)
+      passes = RectsApart(*source_rect, h.args[i]->rect);
+  }
+  if (!passes)
+    FlushHeldClears();  // (the push below would do it too: here before this resolve's capture reads anything)
   // The destination header as it is now: the game often builds it on the
   // stack (as for recorded resolves).
   DrawCapture *args = g_capture_pool.Take();  // banjo-nx (2026-10-19): pooled, see DrawCapture
@@ -4564,15 +5053,87 @@ void QueueResolve(u32 device_va, u32 flags, const ClearRect *source_rect, u32 de
   args->depth = clear_depth;
   args->stencil = clear_stencil;
   CaptureStackHeaders(device, args->stack_headers);  // blur-nx (2026-11-10, port 76; its key 215)
-  render_thread::Queue([args] {
-    SetReplayStackHeaders(args->stack_headers.count ? &args->stack_headers : nullptr);
-    ResolveTargetsLocked(args->resolve_targets, args->flags, args->has_rect ? &args->rect : nullptr,
-                         args->dest_texture_va, args->has_dest_format ? &args->dest_format : nullptr,
-                         args->dest_x, args->dest_y, args->dest_level, args->dest_slice,
-                         args->has_color ? args->color : nullptr, args->depth, args->stencil);
-    SetReplayStackHeaders(nullptr);
-    g_capture_pool.Give(args, true);
-  });
+  if (!passes) {
+    PushResolve(args);
+    return;
+  }
+  // Port 796: this resolve goes before the held clears; a clear of its own is held with them (a capture of its own: the targets,
+  // rect and values as now, no destination: the renderer clears and copies nothing).
+  DrawCapture *held = nullptr;
+  if (flags & 0x300) {
+    held = g_capture_pool.Take();
+    ReadResolveTargets(device, held->resolve_targets);
+    held->has_rect = true;
+    held->rect = *source_rect;
+    held->has_color = args->has_color;
+    std::memcpy(held->color, args->color, sizeof(held->color));
+    held->has_dest_format = false;
+    held->flags = flags;
+    held->dest_texture_va = 0;
+    held->dest_x = held->dest_y = 0;
+    held->dest_level = held->dest_slice = 0;
+    held->depth = clear_depth;
+    held->stencil = clear_stencil;
+    held->stack_headers = args->stack_headers;  // (the surfaces the game described on its stack, as for the resolve)
+    args->flags = flags & ~0x300u;
+  }
+  g_resolve_clears_passed.fetch_add(1, std::memory_order_relaxed);
+  {
+    // Port 796, second form: the resolve held as well, joined to a held one of the same kind next to it (renut_resolve_joins); a
+    // group is joined only while no other held resolve writes its destination texture, so no write passes another of the same place.
+    static const bool joins_key = REXCVAR_GET(renut_resolve_joins);
+    const bool joins = joins_key && banjo::renut_gpu::g_ab_off_plain != 621;  // (in-run A/B 621: the off half joins nothing)
+    std::unique_lock lock(g_held_clears_mutex);
+    HeldClears &h = g_held_clears;
+    bool joined = false;
+    if (joins && h.copies) {
+      DrawCapture &last_same = *h.copy[h.copies - 1];
+      for (u32 i = 0; i < h.copies && !joined; ++i) {
+        DrawCapture &c = *h.copy[i];
+        if (c.dest_texture_va != args->dest_texture_va)
+          continue;
+        bool alone = true;  // the only held resolve into this texture
+        for (u32 j = 0; j < h.copies; ++j)
+          alone = alone && (j == i || h.copy[j]->dest_texture_va != args->dest_texture_va);
+        joined = alone && JoinResolve(c, *args);
+      }
+      (void)last_same;
+    }
+    if (joined) {
+      g_capture_pool.Give(args);  // (the game thread's give-back: Give(.., true) is the render thread's own list)
+      g_resolves_joined.fetch_add(1, std::memory_order_relaxed);
+    } else if (h.copies < kMostHeldClears && (joins || h.copies)) {
+      // held (behind any held resolve: a resolve never passes another one)
+      h.device_va = device_va;
+      h.copy[h.copies++] = args;
+    } else if (!h.copies) {  // (not joining, none held: pushed now, ahead of the held clears, as the first form did)
+      lock.unlock();
+      t_held_clears_push = true;
+      PushResolve(args);
+      t_held_clears_push = false;
+      lock.lock();
+    } else {  // (no room: everything held goes first, then this one)
+      lock.unlock();
+      FlushHeldClears();
+      PushResolve(args);
+      lock.lock();
+    }
+    if (h.copies)
+      g_held_clears_armed.store(true, std::memory_order_release);
+  }
+  if (held) {
+    std::lock_guard lock(g_held_clears_mutex);
+    HeldClears &h = g_held_clears;
+    h.device_va = device_va;
+    h.args[h.count++] = held;
+    g_held_clears_armed.store(true, std::memory_order_release);
+    const uint64_t n = g_resolve_clears_held.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n == 1 || n % 20000 == 0)
+      RGPU_INFO("[renut] renut_resolve_clears_held: {} clears made after the resolves that followed them ({} resolves passed held "
+                "clears, {} joined to the one before, {} clears joined, {} flushes)", n,
+                g_resolve_clears_passed.load(std::memory_order_relaxed), g_resolves_joined.load(std::memory_order_relaxed),
+                g_resolve_clears_joined.load(std::memory_order_relaxed), g_resolve_clear_flushes.load(std::memory_order_relaxed));
+  }
 }
 
 } // namespace renut::gpu

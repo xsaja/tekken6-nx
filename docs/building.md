@@ -268,8 +268,10 @@ hand port; the docs, Katamari's files and dist/ are skipped. Conflicts are left 
 python tools/ult_port_sync.py --base <BASE_DIR> --port <PORT_DIR> --range <last port taken>..<base commit> --dry-run
 ```
 
-`--range` takes the base's "Port N: ..." commits, oldest first (`--skip N` leaves out a port that is a copy of the port's
-own work); a PORTS.json of `[[port, commit], ...]` does the same by hand. Its log is `<PORT_DIR>/out/ult_port_sync.txt`.
+`--range` takes every base commit in the range, oldest first, numbered by its subject ("Port N", "Ports N-M"; 0 for none):
+since 2026-12-18, when the multi-port commits ("Ports 908 and 909", "Ports 945-947") turned out to be left out by the
+"Port N"-only form. `--skip N` leaves out a port that is a copy of the port's own work; a PORTS.json of
+`[[port, commit], ...]` does the same by hand. The whole order of a sync, as a prompt: [syncing-a-port-prompt.md](syncing-a-port-prompt.md). Its log is `<PORT_DIR>/out/ult_port_sync.txt`.
 sasrt-nx took ports 45-129 with it: 130 files, 136 conflict blocks resolved by hand. Build and test after, as for any
 port: the merge knows the text, not the program.
 Port 134 (the XMA frame cache v2) rewrites most of `sdk/src/audio/xma_context.cpp`: a port that never took the base's

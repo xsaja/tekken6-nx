@@ -25,6 +25,12 @@
 #include <rex/ppc/context.h>
 
 #include "cpu/banjo_hot_common.h"
+// Game-code idea 267 (rex/ppc/fixed_ctx.h, which says why): in a file of the game's code the guest registers are reached by their argument and
+// through x27, so nothing may promise the compiler that an argument is the only way to them (REX_FUNC, the hand natives and tiny functions
+// say so: `PPCContext& __restrict ctx`).
+#if defined(REX_GUEST_TU) && defined(RENUT_FIXED_CTX) && defined(__SWITCH__) && defined(__GNUC__) && !defined(__clang__)
+#define __restrict
+#endif
 // Game-code idea 254 (tools/tiny_calls.py): the tiny functions the copies call, as text.
 #if __has_include("hot/rex_tiny.h")
 #include "hot/rex_tiny.h"
@@ -161,6 +167,16 @@ struct InPlaceCopy {
 #define BANJO_HOT_GUARD_FORMS 1
 #endif
 #endif
+// pgr4-nx (2026-12-16; blur-nx 2026-11-16), ported with the SDK library natives (port of tools/port_natives.py): true while this
+// thread is inside a guarded call (banjo_hot_guest.cpp); the natives the guard cannot compare with their originals decline
+// then. Without the guard's forms there is no guarded call.
+namespace banjo::hot {
+#if BANJO_HOT_GUARD_FORMS
+bool GuardBusy() noexcept;
+#else
+[[gnu::always_inline]] constexpr bool GuardBusy() noexcept { return false; }
+#endif
+}  // namespace banjo::hot
 // The copy's entry, n_<ID>::Native (tools/localize_native.py writes "BANJO_HOT_NATIVE_SPEC inline void Native"): out of
 // line behind a hook (one body, the hook's paths around it), inlinable in place, so the compiler and LTO may put a copy
 // into its callers. Each header falls back to the hooked spec.
@@ -290,6 +306,7 @@ template <auto NativeFn>
   }                                                                                                              \
   BANJO_HOT_COPY_SECTION(SYM)                                                                                    \
   REX_HOOK_RAW(SYM) {                                                                                            \
+    REX_CTX_CHECK(ctx); /* game-code idea 267 */                                                                 \
     if (banjo::hot::TryCustomOverride<&banjo::hot::n_##ID::Native>(ctx, base)) return;                           \
     if constexpr (DEFAULT)                                                                                       \
       BANJO_HOT_IN_PLACE_CALL(ID); /* game-code idea 20 */                                                       \
@@ -354,3 +371,14 @@ template <auto NativeFn>
     BANJO_HOT_POISON(ID);                                                                                        \
   }
 #endif  // BANJO_HOT_IN_PLACE
+
+// renut-ultimate (2026-12-16, the codegen predictor's flag sweep; the user's OK for flags on the hot units that keep results exact):
+// per-root options. app/src/cpu/hot/banjo_hot_opt.inc (a game's own list) gives roots an optimize attribute on a declaration before
+// their definitions (GCC applies a declaration's attribute to the definition; the always_inline members still inline). Beautiful
+// Katamari's: the 267 roots its job threads run (88 % of those threads' hot visits, 2.5 % of the main thread's) at -O2 -fno-tree-pre:
+// on the console all hot units at -O2 -fno-tree-pre made the job pool 4.3 % and the renderer 4.5 % cheaper but the main thread
+// 3.3 % dearer; this list alone (ABBA, 2026-12-16): main -0.75 %, job pool -1.0 %, render -4.3 %, all threads -2.5 % of CPU.
+// GCC only (clang ignores optimize with a warning a root). CMake RENUT_HOT_OPT_ROOTS OFF (RENUT_HOT_OPT_ROOTS_OFF): no list.
+#if !defined(RENUT_HOT_OPT_ROOTS_OFF) && defined(__GNUC__) && !defined(__clang__) && __has_include("hot/banjo_hot_opt.inc")
+#include "hot/banjo_hot_opt.inc"
+#endif

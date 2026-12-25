@@ -22,6 +22,8 @@ add_library(rexcore OBJECT
     string_buffer.cpp
     threading.cpp
     timer_queue.cpp
+    trail.cpp  # renut-ultimate (port 779): the memory predictor's helper thread
+    runahead.cpp  # the redesign table's T14: the run-ahead helper (rex/runahead.h)
     utf8.cpp
     vec128.cpp
 )
@@ -86,6 +88,7 @@ elseif(REXGLUE_PLATFORM_SWITCH)
         dynlib_switch.cpp             # an NRO has no dlopen
         exception_handler_switch.cpp  # a single __libnx_exception_handler
         fiber_switch.cpp              # context switch in assembly, without ucontext
+        fixed_ctx_switch.cpp          # the way from host code into the generated code (game-code idea 267)
         quiet_calls_switch.cpp        # shared routines that leave the caller's registers alone (game-code ideas 233, 245)
         guest_memory_switch.cpp       # core: window, mirrors and protection by unmapping
         mapped_memory_switch.cpp      # no file mmap: read into RAM with a cap

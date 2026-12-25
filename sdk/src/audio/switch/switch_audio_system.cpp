@@ -19,6 +19,8 @@
 #include <rex/assert.h>
 #include <rex/audio/conversion.h>
 #include <rex/audio/flags.h>
+#include <rex/audio/output_limit.h>  // port 933
+#include <rex/audio/repeat_mute.h>  // port 953
 #include <rex/cvar.h>
 #include <rex/logging.h>
 
@@ -34,6 +36,26 @@ extern "C" void RexSwitchPerfMax(unsigned id, u64 value);
 extern "C" bool RexSwitchPerfAddOn(void);  // port 542: switch_perf.cpp, whether the counters are read by a report
 
 REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
+// Port 953 (hydro-thunder-nx 92606f50, 2026-12-16): see rex/audio/repeat_mute.h. Not exact (a sound that really repeats its 1024
+// frames twice over, a synthesized tone of the right pitch, is muted too), so off.
+REXCVAR_DEFINE_BOOL(audio_switch_mute_repeats, false, "Audio",
+                    "Soft-mute exact repeats of 256-frame PCM blocks, two in a row, when the guest's mixer stalls and hands the "
+                    "output its last 1024 frames again (level loads). A tone that repeats exactly every 1024 frames is muted "
+                    "too. false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(audio_switch_buffer_log, false, "Audio",
+                    "Log, once a second, the Switch output's queue depth, missed frames, repeated stereo blocks, saturated samples "
+                    "and device stalls ([audio-buffers], warning level; no PCM is written)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 933 (mua2-nx d16a208d, 2026-12-15, the user: "volume in this port is low ... it's just low across the board"): a gain on the
+// whole mix, with a soft limit above audio_output_knee so peaks the gain lifts over full scale round off instead of
+// clipping. 1 = as before (the limit then never acts: nothing above full scale was ever clipped quietly).
+REXCVAR_DEFINE_DOUBLE(audio_output_gain, 1.0, "Audio",
+                      "Gain on the whole output mix (1 = none; 2 = +6 dB), soft-limited near full scale; read once")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_DOUBLE(audio_output_knee, 0.75, "Audio",
+                      "Where audio_output_gain's soft limit starts (0.5 to 1 of full scale); read once")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Port 542 (wwe2k14-nx v1.0.1, its 0906b13f; hardened).
 REXCVAR_DEFINE_BOOL(audio_gap_counter, true, "Audio",
                     "Counts, for the profiler's audio line, the silent gaps (up to 256 ms) between sound in the game's "
@@ -86,6 +108,48 @@ constexpr uint32_t kBufferSamples = kFramesPerBuffer * SwitchAudioDriver::kChann
 constexpr uint32_t kBufferBytes = kBufferSamples * 2 * sizeof(s16);
 // audout wants page-aligned sample memory.
 constexpr uint32_t kBufferAllocBytes = (kBufferBytes + 0xFFF) & ~0xFFFu;
+
+// Port 953 (hydro-thunder-nx): the guest's blocks, and the repeat mute's buffer, as the header's constants.
+static_assert(rex::audio::RepeatMute::kBlockFrames == SwitchAudioDriver::kChannelSamples);
+static_assert(rex::audio::RepeatMute::kBlocks == kFramesPerBuffer);
+static_assert(rex::audio::RepeatMute::kBufferSamples == kBufferSamples * 2);
+
+// audio_switch_buffer_log. Only the output thread touches this state. Compare at guest frame boundaries:
+// a stale 1024-sample mix can start partway through an audout buffer.
+struct BufferLog {
+  std::array<s16, kBufferSamples * 2> previous{};
+  uint32_t streak = 0;
+  u64 last_fill = 0;
+  u64 start = 0;
+  struct Window {
+    size_t min_queue = SIZE_MAX, max_queue = 0;
+    uint32_t buffers = 0, missing = 0, clipped = 0, empty_wakes = 0;
+    uint32_t matches = 0, repeats = 0;
+    u64 max_gap = 0;
+  } window;
+
+  void Observe(const s16* pcm, u64 now, uint32_t missing, uint32_t clipped) {
+    if (last_fill) window.max_gap = std::max(window.max_gap, now - last_fill);
+    last_fill = now;
+    ++window.buffers;
+    window.missing += missing;
+    window.clipped += clipped;
+    constexpr size_t width = SwitchAudioDriver::kChannelSamples * 2;
+    for (size_t i = 0; i < previous.size(); i += width) {
+      if (std::memcmp(pcm + i, previous.data() + i, width * sizeof(s16)) == 0 &&
+          std::any_of(pcm + i, pcm + i + width, [](s16 v) { return v != 0; })) {
+        ++window.matches;
+        if (++streak == kFramesPerBuffer) {
+          ++window.repeats;
+          streak = 0;
+        }
+      } else {
+        streak = 0;
+      }
+    }
+    std::memcpy(previous.data(), pcm, kBufferBytes);
+  }
+};
 
 // Above guest threads (0x3B) so the device is never starved, like the audio
 // pump of MarathonRecomp-NX (0x2B).
@@ -206,6 +270,9 @@ void SwitchAudioDriver::RequestFrame() {
 /* --- system ------------------------------------------------------------------ */
 
 struct SwitchAudioSystem::Output {
+  std::unique_ptr<BufferLog> buffer_log;  // port 953: audio_switch_buffer_log, null when off
+  rex::audio::RepeatMute repeat_mute;     // port 953: audio_switch_mute_repeats
+  bool mute_repeats = false;
   Thread thread{};
   bool thread_created = false;
   std::atomic<bool> running{false};
@@ -277,6 +344,8 @@ void SwitchAudioSystem::DestroyDriver(AudioDriver* driver) {
 
 bool SwitchAudioSystem::StartOutput() {
   auto output = std::make_unique<Output>();
+  output->mute_repeats = REXCVAR_GET(audio_switch_mute_repeats);  // port 953
+  if (REXCVAR_GET(audio_switch_buffer_log)) output->buffer_log = std::make_unique<BufferLog>();  // port 953
   output->pump = REXCVAR_GET(audio_switch_pump);
   output->gap_counter = REXCVAR_GET(audio_gap_counter);  // port 542
   output->fail_inject = static_cast<uint32_t>(std::max(REXCVAR_GET(blur_audout_fail_inject), 0));
@@ -409,10 +478,16 @@ static void NoteGuestGap(bool& last_frame_sounding, uint32_t& gap_frames, const 
 
 void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
   Output& output = *output_;
+  auto* log = output.buffer_log.get();  // port 953
+  const u64 fill_tick = log ? armGetSystemTick() : 0;
   output.mix.fill(0.0f);
   // Snapshot once, so a change mid-buffer cannot split it across two mixes.
   const StereoFold fold = GetStereoFold();
   const float gain = GetOutputGain();
+  // Port 933: audio_output_gain is applied below, after the fold: the fold's conversion clamps each client's samples at
+  // full scale, so a gain passed into it would clip the loudest moments hard before the soft limit could round them off.
+  static const float output_gain = rex::audio::OutputGain(REXCVAR_GET(audio_output_gain));
+  static const float output_knee = rex::audio::OutputKnee(REXCVAR_GET(audio_output_knee));
   uint32_t frames_mixed = 0;
   uint32_t frames_missing = 0;
   // Port 542: one relaxed load per buffer; nothing below is done when no report reads the counters.
@@ -427,6 +502,11 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
       float* out = output.mix.data() + frame * SwitchAudioDriver::kChannelSamples * 2;
       bool frame_missing = false;
       for (SwitchAudioDriver* driver : drivers_) {
+        if (log && frame == 0) {  // port 953
+          const size_t depth = driver->QueuedFrames();
+          log->window.min_queue = std::min(log->window.min_queue, depth);
+          log->window.max_queue = std::max(log->window.max_queue, depth);
+        }
         // A client with nothing queued contributes silence and gets no
         // release, exactly as the SDL driver does on underrun.
         if (driver->MixFrameInto(out, fold, gain, !output.pump)) {
@@ -454,9 +534,12 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
         ++extra_non_finite;
         value = 0.0f;
       }
+      if (output_gain != 1.0f) [[unlikely]]
+        value *= output_gain;  // port 933
       const float magnitude = std::fabs(value);
       pico = std::max(pico, magnitude);
       saturated += magnitude > 1.0f ? 1 : 0;
+      value = rex::audio::SoftLimit(value, output_gain, output_knee);  // port 933 (a gain of 1 or less: unchanged)
       samples[i] = static_cast<s16>(std::lrint(std::clamp(value, -1.0f, 1.0f) * 32767.0f));
       pcm_nonzero |= samples[i] != 0;
     }
@@ -469,6 +552,8 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
   RexSwitchPerfMax(23, static_cast<u64>(std::min(pico, 100.0f) * 10000.0f));
   output.buffers[buffer_index].data_size = kBufferBytes;
   output.buffers[buffer_index].data_offset = 0;
+  if (log) log->Observe(samples, fill_tick, frames_missing, saturated);  // port 953
+  if (output.mute_repeats && !REXCVAR_GET(audio_mute)) output.repeat_mute.Process(samples);  // port 953
   ++output.appends;
   Result rc = (output.fail_inject && output.appends % output.fail_inject == 0)
                   ? MAKERESULT(153, 8)  // blur_audout_fail_inject: as audout's refusal (0x1099)
@@ -563,6 +648,8 @@ void SwitchAudioSystem::OutputThreadMain() {
     FillAndAppend(i);
   }
   const u64 interval = armNsToTicks(kPumpIntervalNs * output.frames_per_tick);  // blur-nx (2026-11-13, M-43)
+  auto* log = output.buffer_log.get();  // port 953
+  if (log) log->start = armGetSystemTick();
   u64 deadline = armGetSystemTick() + interval;
   while (output.running.load(std::memory_order_relaxed)) {
     if (on_system_core) RexSwitchSampleCoreIdle();  // banjo-nx (2026-10-27): at most every 100 ms
@@ -599,6 +686,23 @@ void SwitchAudioSystem::OutputThreadMain() {
     }
     // blur-nx (2026-11-12, diagnostic): a wake that found every buffer released: the device had nothing left to play.
     if (released_in_wake >= kBufferCount) RexSwitchPerfAdd(58, 1);
+    // Port 953: report after servicing every released buffer, outside all driver locks.
+    if (log) {
+      auto& w = log->window;
+      if (released_in_wake >= kBufferCount) ++w.empty_wakes;
+      const u64 now = armGetSystemTick();
+      const u64 elapsed = armTicksToNs(now - log->start);
+      if (elapsed >= 1'000'000'000ull) {
+        REXLOG_WARN("[audio-buffers] {:.0f}ms buffers={} queue_min/max={}/{} missing256={} "
+                    "matches256={} repeats1024={} clipped={} empty_wakes={} max_fill_gap_ms={:.2f} "
+                    "append_failures_total={} drops_total={}",
+                    double(elapsed) / 1e6, w.buffers, w.min_queue == SIZE_MAX ? -1 : int(w.min_queue),
+                    w.max_queue, w.missing, w.matches, w.repeats, w.clipped, w.empty_wakes,
+                    double(armTicksToNs(w.max_gap)) / 1e6, output.append_failures, output.dropped_frames);
+        w = {};
+        log->start = now;
+      }
+    }
   }
 }
 

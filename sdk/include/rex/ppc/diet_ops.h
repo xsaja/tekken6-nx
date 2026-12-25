@@ -292,6 +292,12 @@ REX_SMALL_HELPER double SingleToDoublePure(uint32_t bits) noexcept {
   return double(std::bit_cast<float>(bits));
 #endif
   const uint32_t fraction = bits & 0x007FFFFFu;
+#if defined(REX_FPCR_ONE_MODE) && defined(__aarch64__) && !defined(REX_PURE_LFS_INTEGER)
+  // game-code idea 268: converted first, and only what comes out as zero looked at (a denormal single reads as zero in the one flush mode;
+  // without it the conversion is exact): one float compare for three integer instructions, beside the value's own way.
+  const double converted = double(std::bit_cast<float>(bits));
+  if (converted != 0.0) [[likely]] return converted;
+#endif
   if ((bits & 0x7F800000u) == 0 && fraction != 0) [[unlikely]] {
     REX_NX_CENSUS(40);  // ssasr-nx (2026-11-26): a denormal single through a float copy (REX_SSASR_PURE_FLUSH reads it as 0)
     const int shift = __builtin_clz(fraction) - 8;  // 1..23: brings the leading one to bit 23
@@ -300,6 +306,15 @@ REX_SMALL_HELPER double SingleToDoublePure(uint32_t bits) noexcept {
     return std::bit_cast<double>((uint64_t(bits >> 31) << 63) | (exponent << 52) | mantissa);
   }
   return double(std::bit_cast<float>(bits));
+}
+
+/// The same of a single that is in the float unit already (a vector's lane: tools/stack_vectors.py), which it leaves only as a zero.
+REX_SMALL_HELPER double SingleToDoublePureF(float single) noexcept {
+#if defined(REX_FPCR_ONE_MODE) && defined(__aarch64__)
+  const double converted = double(single);
+  if (converted != 0.0) [[likely]] return converted;
+#endif
+  return SingleToDoublePure(std::bit_cast<uint32_t>(single));
 }
 
 /// stfs of the value such an lfs loaded: `float(double(single))` with the mode off is the single again, except

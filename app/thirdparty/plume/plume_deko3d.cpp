@@ -485,6 +485,15 @@ namespace plume {
         case RenderFormat::R8_SNORM: size = DkVtxAttribSize_1x8; type = DkVtxAttribType_Snorm; return true;
         case RenderFormat::R8_UINT: size = DkVtxAttribSize_1x8; type = DkVtxAttribType_Uint; return true;
         case RenderFormat::R8_SINT: size = DkVtxAttribSize_1x8; type = DkVtxAttribType_Sint; return true;
+        // pgr3-nx (2026-12-14, pgr3_packed_vertices)
+        case RenderFormat::R10G10B10A2_SNORM_VERTEX: size = DkVtxAttribSize_10_10_10_2; type = DkVtxAttribType_Snorm; return true;
+        case RenderFormat::R10G10B10A2_UNORM_VERTEX: size = DkVtxAttribSize_10_10_10_2; type = DkVtxAttribType_Unorm; return true;
+        case RenderFormat::R16G16B16A16_SSCALED: size = DkVtxAttribSize_4x16; type = DkVtxAttribType_Sscaled; return true;
+        case RenderFormat::R16G16B16A16_USCALED: size = DkVtxAttribSize_4x16; type = DkVtxAttribType_Uscaled; return true;
+        case RenderFormat::R16G16_SSCALED: size = DkVtxAttribSize_2x16; type = DkVtxAttribType_Sscaled; return true;
+        case RenderFormat::R16G16_USCALED: size = DkVtxAttribSize_2x16; type = DkVtxAttribType_Uscaled; return true;
+        case RenderFormat::R8G8B8A8_SSCALED: size = DkVtxAttribSize_4x8; type = DkVtxAttribType_Sscaled; return true;
+        case RenderFormat::R8G8B8A8_USCALED: size = DkVtxAttribSize_4x8; type = DkVtxAttribType_Uscaled; return true;
         default: return false;
         }
     }
@@ -1330,6 +1339,10 @@ namespace plume {
         return (max ? fa > fb : fa < fb) ? a : b;
     }
 
+    const std::vector<uint32_t> *Deko3DShaderRawInputs(const RenderShader *shader) {
+        const Deko3DShader *s = static_cast<const Deko3DShader *>(shader);
+        return s && s->usage.rawInputs && Deko3DGetOptions().vsInputMask ? &s->usage.vertexInputs : nullptr;
+    }
     const std::vector<uint32_t> *Deko3DShaderPreshader(const RenderShader *shader) {
         const Deko3DShader *s = static_cast<const Deko3DShader *>(shader);
         return s && !s->usage.preProgram.empty() ? &s->usage.preProgram : nullptr;
@@ -1389,7 +1402,8 @@ namespace plume {
                 Deko3DApplyImageTrack(track);
         }
         if (t == nullptr || !t->valid) {  // sasrt-nx (2026-11-08): an emptied slot names no texture
-            const Deko3DImageTrack track{this, descriptorIndex - imageFirst, nullptr, {0, 0, 0}, false};
+            // Port 777 (edge_of_time_nx; Deko3DOptions::emptiedSlotSize): and its size is 0.
+            const Deko3DImageTrack track{this, descriptorIndex - imageFirst, nullptr, {0, 0, 0}, g_deko3dOptions.emptiedSlotSize};
             if (!g_deko3dImageTrackHook || !g_deko3dImageTrackHook(track))
                 Deko3DApplyImageTrack(track);
         }
@@ -1740,11 +1754,12 @@ namespace plume {
     static uint64_t g_boostSince = 0;
 
     Deko3DDevice::~Deko3DDevice() {
+        bool threadsLeft = false;  // port 777
         {  // blur-nx (2026-11-18): the spare-chunk thread stopped first (it makes blocks and adds chunks)
             std::unique_lock<std::mutex> lock(spareMutex);
             spareStop = true;
             spareWake.notify_all();
-            spareDone.wait_for(lock, std::chrono::seconds(2), [this] { return !spareRunning; });
+            threadsLeft = !spareDone.wait_for(lock, std::chrono::seconds(2), [this] { return !spareRunning; });
         }
         {
             std::lock_guard<std::mutex> lock(g_boostMutex);  // banjo-nx (2026-10-23): never left in boost mode
@@ -1761,7 +1776,13 @@ namespace plume {
         compileWake.notify_all();
         {
             std::unique_lock<std::mutex> lock(compileMutex);
-            compileDone.wait_for(lock, std::chrono::seconds(2), [this] { return !compilerReady; });
+            threadsLeft |= !compileDone.wait_for(lock, std::chrono::seconds(2), [this] { return !compilerReady; });
+        }
+        // Port 777 (2026-12-14, edge_of_time_nx joins its threads here): one still in a compile, or making a block, after
+        // the two seconds still uses the device: its memory is left to the process's end, not freed under it.
+        if (threadsLeft) {
+            logf("device: a thread still works after 2 s; its memory stays until the process ends");
+            return;
         }
         collectRetired();
         for (Retired &r : retired) {
@@ -1775,6 +1796,8 @@ namespace plume {
             destroyBlock(c.first);
         if (pushBlock)
             destroyBlock(pushBlock);
+        if (texSizeBlock)  // port 777 (edge_of_time_nx)
+            destroyBlock(texSizeBlock);
         if (zeroBlock)
             destroyBlock(zeroBlock);
         if (queue)
@@ -1958,6 +1981,50 @@ namespace plume {
         leaveBlockCrumb(m.size, m.flags, 0, what);  // blur-nx (2026-11-13)
         DkMemBlock block = dkMemBlockCreate(&m);
         blockMade(block, what);
+        return block;
+#endif
+    }
+
+    // nfsmw-nx (2026-12-20, Switch Frame Tap): a block of exactly 'size' bytes (a multiple of the page) whose neighbours
+    // are never mapped for the GPU: a grain of ordinary memory on each side, inside the same range of the region. The
+    // kernel joins adjacent device-mapped blocks into one entry of its memory map, and a tool that finds the display's
+    // buffers by their size (Switch Frame Tap) then has no entry of that size. None: no room in the region (the caller
+    // falls back to makeBlock).
+    DkMemBlock Deko3DDevice::makeIsolatedBlock(uint32_t size, uint32_t flags, const char *what) {
+#if defined(PLUME_DEKO3D_GUARDS)
+        (void)size; (void)flags; (void)what;
+        return nullptr;
+#else
+        if (!g_regionOn || size % DK_MEMBLOCK_ALIGNMENT)
+            return nullptr;
+        const uint64_t span = alignUp64(size, kRegionGrain) + 2 * kRegionGrain;
+        uintptr_t at = 0;
+        uint64_t regionSize = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_regionMutex);
+            if (g_region.high)
+                at = g_region.alloc(span, kRegionStep, [](uintptr_t low) { return regionMoveHeapEnd(low, true); });
+            regionSize = g_region.high - g_region.low;
+        }
+        if (!at)
+            return nullptr;
+        DkMemBlockMaker m;
+        dkMemBlockMakerDefaults(&m, dk, size);
+        m.flags = flags;
+        void *storage = reinterpret_cast<void *>(at + kRegionGrain);
+        memset(storage, 0, size);
+        armDCacheFlush(storage, size);
+        m.storage = storage;
+        g_regionBytesNow.store(regionSize, std::memory_order_relaxed);
+        leaveBlockCrumb(m.size, m.flags, 1, what);
+        DkMemBlock block = dkMemBlockCreate(&m);
+        blockMade(block, what);
+        std::lock_guard<std::mutex> lock(g_regionMutex);
+        if (block)
+            g_regionBlocks.emplace(block, std::make_pair(at, span));
+        else
+            g_region.release(at, span, kRegionGiveBackAt, kRegionKeep, kRegionStep,
+                             [](uintptr_t low) { return regionMoveHeapEnd(low, false); });
         return block;
 #endif
     }
@@ -2541,6 +2608,7 @@ namespace plume {
         usage.uboMask = uint32_t(strtoul(field("ubo=").c_str(), nullptr, 16));
         usage.ssboMask = uint32_t(strtoul(field("ssbo=").c_str(), nullptr, 16));
         usage.textures = field("tex=") == "1";
+        usage.texturesUnknown = usage.textures && field("msb=").empty() && ((usage.uboMask >> 2) & 1u);  // port 776 (UBO 2: shared)
         usage.txqMask = uint32_t(strtoul(field("txq=").c_str(), nullptr, 16));  // banjo-nx (2026-10-19)
         // ssasr-nx (2026-12-01): the bindings whose texel step reads entry 64 + k (passes scaledsize and rcptab)
         usage.tsxMask = uint32_t(strtoul(field("tsx=").c_str(), nullptr, 16));
@@ -2741,6 +2809,7 @@ namespace plume {
         // banjo-nx (2026-10-27): a vertex shader whose text never names gl_VertexID cannot read it, in any variant (a
         // variant's defines only remove code): its draws may give their base vertex to the draw (Renut's whole-buffer
         // draws), the vertex index it does not read being the only thing that differs.
+        shader->usage.rawInputs = shader->stage == DkStage_Vertex && text.find("vec4 dk_vin(uint s)") != std::string::npos;  // pgr3-nx
         shader->usage.readsVertexId = shader->stage != DkStage_Vertex || text.find("gl_VertexID") != std::string::npos;
         // banjo-nx (2026-11-23, banjo_renut_tile_twin_merge): twinsel's own read of it counts (dk_twin_lower).
         shader->usage.readsFragCoord = shader->stage != DkStage_Fragment || text.find("gl_FragCoord") != std::string::npos;
@@ -2792,6 +2861,7 @@ namespace plume {
         logf("uam thread: starting (heap %" PRIu64 " MB free, process %" PRIu64 " MB unused)", heapFree >> 20, processFree >> 20);
         const uint64_t i0 = armTicksToNs(armGetSystemTick());
         uam::setBanjoFlags(g_deko3dOptions.uamFlags);  // banjo-nx (2026-10-18)
+        uam::setBanjoFlags2(g_deko3dOptions.uamFlags2);  // port 794
         // banjo-nx (2026-10-18): off the render thread's core and below the game's threads (package 33's first run
         // compiled 231 variants during play: a core busy for minutes, every thread slower).
         {
@@ -3450,6 +3520,20 @@ namespace plume {
                id == 909 || (id >= 920 && id <= 923) || id == 929;
     }
 
+    // Port 986: the constants the wider generic variant drops as well (Deko3DOptions::genericDropsWide). Each one's default
+    // leaves the shader reading the value at run time, which is the rule above (tools/deko3d_glsl_opt.py: plainfetch and
+    // onex 926; vsepi 932; stack3d 934-936; fetchendian 937-939; expfmt 940-943; expwin 944; fetchconv 950-957 and
+    // 1308-1315, its 3D / cube exponents 958-973 and 1324-1347; scalespec 1350-1355; fltneg 1403, the same bits either
+    // way; 933, 1300-1307, 1316-1323, 1332-1339 and 1348-1349 are set by nothing). Not 945 (the export experiments: its
+    // values draw differently on purpose). tools/deko3d_variant_cache.py's generic_drops_wide is the same list.
+    static bool genericDropsWideOnly(uint32_t id) {
+        return id == 926 || (id >= 932 && id <= 944) || (id >= 950 && id <= 973) || (id >= 1300 && id <= 1355) || id == 1403;
+    }
+
+    static bool genericDropsActive(uint32_t id) {
+        return genericDrops(id) || (g_deko3dOptions.genericDropsWide && genericDropsWideOnly(id));
+    }
+
     void Deko3DSetBackgroundThread(bool background) { t_backgroundThread = background; }
     void Deko3DSetDrawVariants(bool draw) { t_drawVariants = draw; }
     void Deko3DSetUrgentVariants(bool urgent) { t_urgentVariants = urgent; }
@@ -3564,16 +3648,38 @@ namespace plume {
         if (pendingKey) {
             for (const SpecDefault &d : shader->specDefaults) {
                 for (uint32_t i = 0; i < specConstantsCount && !droppable; i++)
-                    droppable = specConstants[i].index == d.id && specConstants[i].value != d.value && genericDrops(d.id);
+                    droppable = specConstants[i].index == d.id && specConstants[i].value != d.value && genericDropsActive(d.id);
             }
         }
-        auto generic = [&]() -> const DkShader * {
+        // Port 986: the constants a generic variant keeps, by the classic list or the wide one.
+        auto keptBy = [&](bool wide) {
             std::vector<RenderSpecConstant> kept;
             for (uint32_t i = 0; i < specConstantsCount; i++) {
-                if (!genericDrops(specConstants[i].index))
+                const uint32_t id = specConstants[i].index;
+                if (!genericDrops(id) && !(wide && genericDropsWideOnly(id)))
                     kept.push_back(specConstants[i]);
             }
+            return kept;
+        };
+        // Port 986: the generic variant at hand without a compile: the wide one, else the classic one (a cache made
+        // before the wide list has those). nullptr when neither is loaded or in the cache file.
+        auto genericAtHand = [&]() -> const DkShader * {
+            std::vector<RenderSpecConstant> kept = keptBy(g_deko3dOptions.genericDropsWide);
+            if (const DkShader *s = loadVariant(base, kept.data(), uint32_t(kept.size()), nullptr, true))
+                return s;
+            if (g_deko3dOptions.genericDropsWide) {
+                std::vector<RenderSpecConstant> classic = keptBy(false);
+                // (the classic list dropping nothing: that 'generic' is this variant itself, not a fallback)
+                if (classic.size() != kept.size() && classic.size() != specConstantsCount)
+                    return loadVariant(base, classic.data(), uint32_t(classic.size()), nullptr, true);
+            }
+            return nullptr;
+        };
+        auto generic = [&]() -> const DkShader * {
             g_deko3dStats.variantFallbacks++;
+            if (const DkShader *s = genericAtHand())
+                return s;
+            std::vector<RenderSpecConstant> kept = keptBy(g_deko3dOptions.genericDropsWide);
             return loadVariant(base, kept.data(), uint32_t(kept.size()), nullptr);
         };
         bool failed = false;
@@ -3630,12 +3736,7 @@ namespace plume {
             // (the first batch-5 emulator run: a missing generic variant compiled on the render thread for minutes).
             if (!have && droppable && !t_urgentVariants && g_deko3dOptions.asyncVariants && g_deko3dOptions.asyncCacheReads && g_cacheContains &&
                 g_cacheContains(key)) {
-                std::vector<RenderSpecConstant> kept;
-                for (uint32_t i = 0; i < specConstantsCount; i++) {
-                    if (!genericDrops(specConstants[i].index))
-                        kept.push_back(specConstants[i]);
-                }
-                if (const DkShader *fallback = loadVariant(base, kept.data(), uint32_t(kept.size()), nullptr, true)) {
+                if (const DkShader *fallback = genericAtHand()) {  // port 986: the wide one, else the classic one
                     pending->key = key;
                     pending->glsl = shader->glsl;
                     pending->defines = defines;
@@ -3908,6 +4009,7 @@ namespace plume {
             if (p->tsxMask[i])
                 p->texLines |= 1u << (1356u / 64u);
             p->textures = p->textures || stages[i]->usage.textures;
+            p->texturesUnknown = p->texturesUnknown || stages[i]->usage.texturesUnknown;  // port 776
         }
         p->valid = ok;
         // banjo-nx (2026-10-28): counted once, before anyone has the pipeline (the destructor or the refresh that finds
@@ -4066,6 +4168,31 @@ namespace plume {
                 break;
             }
         }
+        // pgr3-nx (2026-12-15, pgr3_gpu_raw_vertex_inputs): the raw attributes, after the shader's own; a variant fetches the ones
+        // it reads (vsInputMask): its own inputs or these.
+        for (uint32_t i = 0; i < desc.specConstantsCount; i++) {
+            const uint32_t id = desc.specConstants[i].index, v = desc.specConstants[i].value;
+            if (id < 1470 || id > 1477 || !(v >> 31))
+                continue;
+            const uint32_t a = uint32_t(vin.size()) + (id - 1470);
+            if (a >= std::size(p->attribs))
+                continue;
+            static const DkVtxAttribSize kWords[5] = {DkVtxAttribSize_1x32, DkVtxAttribSize_1x32, DkVtxAttribSize_2x32,
+                                                      DkVtxAttribSize_3x32, DkVtxAttribSize_4x32};
+            for (uint32_t k = p->attribCount; k <= a; k++) {
+                memset(&p->attribs[k], 0, sizeof(p->attribs[k]));
+                p->attribs[k].isFixed = 1;
+                p->attribs[k].size = DkVtxAttribSize_1x32;
+                p->attribs[k].type = DkVtxAttribType_Float;
+            }
+            p->attribCount = std::max(p->attribCount, a + 1);
+            DkVtxAttribState &st = p->attribs[a];
+            st.isFixed = 0;
+            st.bufferId = (v >> 8) & 15u;
+            st.offset = (v & 255u) * 16u;
+            st.size = kWords[std::min((v >> 16) & 7u, 4u)];
+            st.type = DkVtxAttribType_Uint;
+        }
         for (uint32_t a = 0; a < p->attribCount; a++)  // sasrt-nx (2026-11-08, Deko3DOptions::vsInputMask)
             p->fetchedAttribs |= uint32_t(p->attribs[a].isFixed == 0) << a;
         for (uint32_t s = 0; s < desc.inputSlotsCount; s++) {
@@ -4126,6 +4253,8 @@ namespace plume {
         if (shader) {
             p->shader = loadVariant(shader, desc.specConstants, desc.specConstantsCount);
             p->uboMask = shader->usage.uboMask;
+            p->textures = shader->usage.textures;  // port 776
+            p->texturesUnknown = shader->usage.texturesUnknown;
             p->ssboMask = shader->usage.ssboMask;
         }
         p->valid = p->shader != nullptr;

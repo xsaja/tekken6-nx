@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -203,13 +204,23 @@ class ContentManager {
   // The package file registered for 'data' (marketplace content only), if it is there; empty otherwise.
   std::filesystem::path PackageFileOf(const XCONTENT_AGGREGATE_DATA& data);
 
- private:
-  std::filesystem::path ResolvePackageRoot(uint64_t xuid, XContentType content_type,
-                                           uint32_t title_id = -1);
+  // Port 912 (evil_within-nx dbd9f88a; XamContentResolve): the content root, and where a package's folder and header file
+  // are on the host.
+  const std::filesystem::path& root_path() const { return root_path_; }
+  // tekken6-nx (2026-12-22, from nfsmw-nx 2.0.1): for a backup of the saves (the game menu's). While the lock is held
+  // the game cannot open, create, delete or set aside a save; SavedGameBusy says one is open or being written again.
+  std::unique_lock<std::recursive_mutex> TryLockSaves() {
+    return std::unique_lock<std::recursive_mutex>(saves_mutex_, std::try_to_lock);
+  }
+  bool SavedGameBusy();
   std::filesystem::path ResolvePackagePath(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
   std::filesystem::path ResolvePackageHeaderPath(const std::string_view file_name, uint64_t xuid,
                                                  uint32_t title_id,
                                                  XContentType content_type) const;
+
+ private:
+  std::filesystem::path ResolvePackageRoot(uint64_t xuid, XContentType content_type,
+                                           uint32_t title_id = -1);
   // blur-nx 1.0.2 (SetAsideContent): where a save being written again waits, and the putting back of one whose
   // rewrite never closed (none while a package of that folder is open: its rewrite is still going on).
   static std::filesystem::path ResolveSetAsidePath(const std::filesystem::path& package_path);
@@ -225,6 +236,7 @@ class ContentManager {
 
   KernelState* kernel_state_;
   std::filesystem::path root_path_;
+  std::recursive_mutex saves_mutex_;  // tekken6-nx (2026-12-22): TryLockSaves, taken before the global lock
 
   // TODO(benvanik): remove use of global lock, it's bad here!
   rex::thread::global_critical_region global_critical_region_;

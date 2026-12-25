@@ -7,12 +7,16 @@
 //                        the order of the console's user list (libnx accountListAllUsers). Switch only.
 //   gamer_picture_file   an image file (PNG or JPEG, at most 4096 x 4096) used instead of a Switch user's icon; on the
 //                        PC the only source.
+// tekken6-nx (2026-12-25): with gamer_picture_file empty, a picture left next to the executable (profile.png,
+// profile.jpg or profile.jpeg) is used first: the player's own picture without editing the toml. A picture that cannot
+// be read or decoded falls back to the next source, and one that is not square is cut to its centre square.
 // The icon is the account service's JPEG (256 x 256), decoded by stb_image (a static JPEG / PNG-only copy here: the
 // SDK's own is PNG-only) and scaled to the game's tile (64 x 64) by area averaging; made once (both keys are read at
 // start). The SDK side is rex/system/xam/gamer_picture.h. Poker Smash's game-menu row (Settings: Gamer picture, the
 // console's users by nickname) is not taken: game_menu.h's SetGameMenuRows is the one slot a game's own rows use, and
 // the row's text has no translations.
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/system/xam/gamer_picture.h>
 
@@ -98,6 +102,19 @@ bool ReadFile(const std::string& path, std::vector<uint8_t>& bytes) {
   return ok;
 }
 
+// The centre square of a picture (the game's tile is square: a wide or tall photo would be squashed).
+void CropToSquare(Picture& p) {
+  const int side = std::min(p.width, p.height);
+  if (p.width == p.height || side <= 0)
+    return;
+  const size_t x0 = size_t(p.width - side) / 2, y0 = size_t(p.height - side) / 2;
+  std::vector<uint8_t> square(size_t(side) * side * 4);
+  for (size_t y = 0; y < size_t(side); ++y)
+    std::memcpy(&square[y * side * 4], &p.rgba[((y0 + y) * p.width + x0) * 4], size_t(side) * 4);
+  p.rgba.swap(square);
+  p.width = p.height = side;
+}
+
 #if REX_PLATFORM_SWITCH
 // The icon of the console's index-th user (its JPEG) and the user's nickname, or false.
 bool SwitchUserIcon(int index, std::vector<uint8_t>& jpeg, std::string& nickname) {
@@ -136,25 +153,35 @@ const Picture& CurrentPicture() {
     const std::string file = REXCVAR_GET(gamer_picture_file);
     const int user = REXCVAR_GET(gamer_picture_user);
     std::vector<uint8_t> bytes;
-    std::string what;
-    bool read = false;
-    if (!file.empty()) {
-      what = "file " + file;
-      read = ReadFile(file, bytes);
-    } else if (user >= 0) {
-      what = "user " + std::to_string(user);
-#if REX_PLATFORM_SWITCH
-      std::string nickname;
-      read = SwitchUserIcon(user, bytes, nickname);
-      what = "the console's user " + std::to_string(user) + " (" + nickname + ")";
-#endif
-    } else {
-      return p;  // both keys off: no picture, no log line
+    const auto take = [&](bool read, const std::string& what) {
+      if (!read || !Decode(bytes, p)) {
+        REXLOG_WARN("[gamer picture] {}: not a picture that can be used (PNG or JPEG, at most {} x {})", what, kMaxSide,
+                    kMaxSide);
+        p = Picture{};
+        return false;
+      }
+      REXLOG_INFO("[gamer picture] {}: {}x{}", what, p.width, p.height);
+      CropToSquare(p);
+      return true;
+    };
+    if (!file.empty() && take(ReadFile(file, bytes), "gamer_picture_file " + file))
+      return p;
+    if (file.empty()) {
+      for (const char* name : {"profile.png", "profile.jpg", "profile.jpeg"}) {
+        const std::string path = (rex::filesystem::GetExecutableFolder() / name).string();
+        if (ReadFile(path, bytes) && take(true, name))
+          return p;
+      }
     }
-    if (read && Decode(bytes, p))
-      REXLOG_INFO("[gamer picture] {}: {}x{} (gamer_picture_user / gamer_picture_file)", what, p.width, p.height);
-    else
-      REXLOG_INFO("[gamer picture] {}: no picture (the white square)", what);
+#if REX_PLATFORM_SWITCH
+    if (user >= 0) {
+      std::string nickname;
+      const bool read = SwitchUserIcon(user, bytes, nickname);
+      take(read, "the console's user " + std::to_string(user));
+    }
+#else
+    (void)user;
+#endif
     return p;
   }();
   return picture;

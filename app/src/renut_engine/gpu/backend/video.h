@@ -404,6 +404,16 @@ inline VideoState &State() {
 // pgr4-nx (2026-12-09): the slots' dims epoch (Video::TextureSlotDimsEpochLocked): moved by any slot's size change;
 // never reset (a new VideoState keeps counting), so a kept answer never meets an old number again.
 extern uint64_t g_texture_slot_dims_epoch;
+// pgr3-nx (2026-12-02, the per-draw batch's #119, pgr3_fills_off_thread): 'work' (guest reads that write upload memory:
+// the kick's vertex conversions) run on the ring cleaner's thread, ahead of the upload ranges handed to it after this
+// call (those are cleaned only once it is done). Returns its number for render_thread::NoteDeferredReads; 0 (nothing
+// queued: the caller runs it) without the ring cleaner.
+uint64_t QueueBackgroundReads(std::function<void()> &&work);
+// renut-ultimate (audit, 2026-12-15): returns once every work handed to QueueBackgroundReads is done (those not started are
+// run here). Before the render thread itself writes guest memory they may read (a memory export's results), or frees
+// host memory they may read (the kept exports).
+void WaitBackgroundReads();
+
 class Video {
 public:
   // UI thread. Creates the plume device, swapchain and renderer pipelines.
@@ -423,7 +433,8 @@ public:
 
   // Guest D3DDevice_Swap: scan out 'image' (nullptr = no guest image this
   // frame) plus the overlay, submit and present.
-  static void Present(const PresentImage *image);
+  // Port 957: 'swap' (the guest's Swap ordinal; 0: none) asks the present for display_sync's cadence hold just before the image is queued.
+  static void Present(const PresentImage *image, uint64_t swap = 0);
   // banjo-nx (2026-10-20, banjo_renut_game_gamma): the device's corrected gamma ramp at a Swap (768 big-endian words,
   // red, green, blue: the 10-bit entry << 6, d3d/hooks/device.cpp StoreGamma); the present applies it when the key is
   // on. Any thread.
@@ -498,6 +509,8 @@ public:
   static void RetireLocked(std::unique_ptr<plume::RenderTextureView> view);
   static void RetireLocked(std::unique_ptr<plume::RenderBuffer> buffer);
   static void RetireLocked(std::unique_ptr<plume::RenderFramebuffer> framebuffer);
+  // Empties 'framebuffer' (one about to be made again): retired, or destroyed with renut_retire_replaced_framebuffers off.
+  static void DropFramebufferLocked(std::unique_ptr<plume::RenderFramebuffer> &framebuffer);
   static void RetireLocked(std::unique_ptr<plume::RenderDescriptorSet> set);
 
   // Records an RGBA8 upload into 'texture' (mip 0) through the frame's upload ring.

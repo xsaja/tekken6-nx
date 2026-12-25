@@ -1873,72 +1873,28 @@ template <class S>
 
 // ---- pgr4-nx
 
-namespace banjo::hand {
+// katamari-nx: the in-run A/B's target in its off half (renut_engine/gpu/banjo_renut_tuning.cpp).
+#if defined(SSASR_NO_AB)
+#include "renut_engine/gpu/ssasr_no_ab.h"
+#else
+#include <atomic>
+#include <rex/latched_switch.h>  // port 459
+namespace banjo::renut_gpu {
+extern std::atomic<int> g_ab_off;
+}  // namespace banjo::renut_gpu
+#endif
+// pgr4-nx (2026-12-16): the SDK library natives' groups, a bit each: set, off (cpu/hot/sdk/pgr4_sdk_natives.h).
+namespace banjo::renut_gpu {
+extern int g_pgr4_sdk_off;
+int Pgr4SdkInit();
+// pgr4-nx (2026-12-16): the faster library natives (cpu/hot/fast/), a bit each: set, off. Bit 63: not read yet.
+extern uint64_t g_pgr4_fast_off;
+uint64_t Pgr4FastInit();
+// pgr4-nx (2026-12-16): bytes the LZX decoder was asked for so far (the in-run A/B reads the loaders' time per decoded KB)
+extern uint64_t g_pgr4_lzx_bytes;
+}  // namespace banjo::renut_gpu
 
-// The natives' own keys (banjo_hot_guest.cpp), each read once: 0 not read yet, 1 off, 2 on.
-// katamari-nx: kMatCopy / kMatMul / kMatTranslation are Beautiful Katamari's (the end of this file); kMemset serves its
-// C runtime memset too. N&B's other natives stay for reference: hand.txt does not list them here, so they never compile.
-enum : uint32_t {
-  kMemcpy = 0,
-  kMemset = 1,
-  kConstants = 2,
-  kFlush = 3,
-  kAudioFilter = 4,
-  kXAudioMix = 5,
-  kMatCopy = 6,
-  kMatMul = 7,
-  kMatTranslation = 8,
-  kMatIdentity = 9,
-  kMatCompare = 10,
-  kCopyWords = 11,
-  kStringHash = 12,
-  kVec4Update = 13,
-  kMatProduct = 14,
-  kVecSet = 15,
-  kSphereBox = 16,
-  kRotate = 17,
-  kTransform = 18,
-  kIntegrate = 19,
-  kSine = 20,
-  kXformChain = 21,  // katamari-nx (2026-11-01, rc10): sub_82277E70
-  kBoxTest = 22,     // sub_82265C08
-  kXlateMul = 23,    // sub_8223A970
-  // pgr4-nx (2026-12-04, the user: "I want 15 natives on the game threads"; app/src/cpu/hot/hand.txt has each one's
-  // console evidence): Project Gotham Racing 4's own natives, at the end of this file.
-  kP4Fill = 24,           // sub_828D8CA0: byte fill
-  kP4ZeroBlocks = 25,     // sub_8280F230: 1 KB blocks cleared by dcbz128
-  kP4Copy1K = 26,         // sub_827FF840: 1 KB copy behind eight dcbz
-  kP4Deinterleave = 27,   // sub_82929768: four interleaved channels to four planar ones, with a gain ramp
-  kP4Planes6 = 28,        // sub_822C2278: a bound against six planes
-  kP4Planes12 = 29,       // sub_822C2198: a bound against twelve planes
-  kP4ParticlesA = 30,     // sub_82855030: a 112-byte record update
-  kP4ParticlesB = 31,     // sub_828550E8: a 112-byte record update with a scalar step
-  kP4MatUnaligned = 32,   // sub_826E1EB8: 4x4 product of unaligned matrices
-  kP4VecEstimates = 33,   // sub_828551B8
-  kP4BitTables = 34,      // sub_823C64A0
-  kP4VecAdd1K = 35,      // sub_827E3878: 1 KB of floats, r3 = r4 + r5
-  kP4Constraints = 36,    // sub_824B1BC8
-  kP4VecMadd1K = 37,     // sub_827E3AC0: 1 KB of floats, r3 = r4 + s * r5
-  kP4Constants = 38,     // sub_826C9908 / sub_826C99F0: Direct3D's shader float-constant writers
-  // The user's ten more (2026-12-04): kP4Constraints above (sub_824B1BC8) and these.
-  kP4Transpose = 39,     // sub_826E2048: unaligned 4x4 transpose
-  kP4Filter = 40,        // sub_82817EA0: one-pole audio filter
-  kP4TreeNext = 41,      // sub_828CCA40: red-black tree iterator step
-  kP4MatConvert = 42,    // sub_822C31D0: 4x4 copy with the w column made (0, 0, 0, 1)
-  kP4Sampler = 43,       // sub_82343198 / sub_82343348: a texture stage's two filters
-  kP4Memset = 44,        // sub_826A50F0: the game's VMX memset
-  kP4Project = 45,       // sub_822BFEA8: world to screen
-  kP4FrustumBuild = 46,  // sub_822C18E0: six frustum planes of a matrix
-  kP4WordCopy = 47,      // sub_828D8238: the small C runtime memcpy (blur-nx's n_82954218)
-  kNatives = 48
-};
-extern uint8_t g_state[kNatives];
-uint8_t Init(uint32_t which);
-[[gnu::always_inline]] inline bool On(uint32_t which) {
-  const uint8_t state = g_state[which];
-  if (state == 2) [[likely]] return true;
-  return state == 0 && Init(which) == 2;
-}
+namespace banjo::hand {
 
 // ---------------------------------------------------------------------------------------------------------------------
 // katamari-nx (2026-10-30): Beautiful Katamari's hand-written natives. Chosen from the PC sampling profile of title,
@@ -1993,3 +1949,25 @@ namespace banjo::hand {
 // PGR4_NATIVES_NEXT
 
 }  // namespace banjo::hand
+
+// pgr4-nx (2026-12-16): the SDK library natives (C runtime, maths, printf, XAudio, the C++ runtime beside it, Direct3D-side
+// maths), cpu/hot/sdk/. Their group switch first: a set bit of g_pgr4_sdk_off turns a group off.
+namespace banjo::hand {
+[[gnu::always_inline]] inline bool SdkOn(unsigned group) {
+  int word = ::banjo::renut_gpu::g_pgr4_sdk_off;
+  if (word < 0) [[unlikely]] word = ::banjo::renut_gpu::Pgr4SdkInit();
+  return ((unsigned(word) >> group) & 1u) == 0u;
+}
+// pgr4-nx (2026-12-16): the faster library natives (cpu/hot/fast/): a bit each of g_pgr4_fast_off, set = off; and their
+// counters (calls taken, declines, fast-path refusals: the numbers each header's notes list), printed with the [hot] report.
+[[gnu::always_inline]] inline bool FastOn(unsigned bit) {
+  uint64_t word = ::banjo::renut_gpu::g_pgr4_fast_off;
+  if (word >> 63) [[unlikely]] word = ::banjo::renut_gpu::Pgr4FastInit();
+  return ((word >> bit) & 1u) == 0u;
+}
+inline constexpr unsigned kFastStats = 6400;
+inline uint64_t g_pgr4_fast_stat[kFastStats];
+}  // namespace banjo::hand
+#define PGR4_FAST_ON(bit) (::banjo::hand::FastOn(bit))
+#define PGR4_FAST_STAT(k) (++::banjo::hand::g_pgr4_fast_stat[(k)])
+#include "cpu/hot/sdk/pgr4_sdk_natives.h"

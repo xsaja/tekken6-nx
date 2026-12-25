@@ -41,6 +41,7 @@
 // 82xxxxxx address the app's sources mention as hooked. The list is app/src/cpu/hot/localized.txt.
 
 // The generated code's macros and helpers: the copies are made of generated statements.
+#define REX_GUEST_TU 1  // game-code idea 267 (rex/ppc/fixed_ctx.h): the copies' file is game code
 #include "renut_pch.h"
 
 // banjo-nx (2026-10-19): whether the generated code marks the store cards (tools/store_cards.py ran and
@@ -66,6 +67,7 @@ extern "C" const bool g_banjo_card_groups = false;
 #include <algorithm>
 #include <atomic>
 #include <cctype>  // blur-nx (2026-11-16): banjo_hot_guard_keep
+#include "native_off_ranges.h"  // port 982
 #include <chrono>
 #include <cmath>    // port 72: the VMX fuzz's absolute error
 #include <cstdio>
@@ -86,11 +88,66 @@ extern "C" const bool g_banjo_card_groups = false;
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/system/xthread.h>  // ssasr-nx (2026-11-27): ssasr_diag_watch_hooks
+#include <rex/runahead.h>        // the redesign table's T14
+#include <rex/trail.h>           // port 779
+
+#include <array>
+#include <iterator>
+
+#if defined(REX_PF_HAS_TRAIL)
+// Port 779 (tools/prefetch_ahead.py): this game's code writes the trail, so its helper thread is worth having.
+#if defined(REX_PF_FANS)  // port 787: and which places of its objects the helper asks for
+static constexpr auto kTrailFans = [] {
+  constexpr int at[][1 + rex::trail::Fan::kLines * 4] = {
+#define REX_PF_FAN_AT(site, ...) {int(std::size({__VA_ARGS__})), __VA_ARGS__},
+      REX_PF_FANS
+#undef REX_PF_FAN_AT
+  };
+  std::array<rex::trail::Fan, 4 * std::size(at)> rows{};
+  static_assert(std::size(at) <= rex::trail::Fan::kMost);
+  for (size_t k = 0; k < std::size(at); ++k)
+    if (!rex::trail::FanRows(&at[k][1], uint32_t(at[k][0]), &rows[4 * k])) throw "a fan with too many lines";
+  return rows;
+}();
+[[maybe_unused]] static const bool g_writes_trail = (rex::trail::GameWrites(kTrailFans.data(), uint32_t(kTrailFans.size())), true);
+#else
+[[maybe_unused]] static const bool g_writes_trail = (rex::trail::GameWrites(), true);
+#endif
+#endif
+#if defined(REX_PF_RUNS) && defined(RENUT_RUNAHEAD)
+// The redesign table's T14 (tools/prefetch_ahead.py's `run` rules, rex/runahead.h): the run-ahead helper's rules, in REX_PF_RUNS' order (a
+// post carries its rule's place in it + 1).
+static constexpr auto kRunRules = [] {
+  constexpr int at[][4 + rex::runahead::Rule::kOffsets + 1] = {
+#define REX_PF_RUN_AT(site, ...) {int(std::size({__VA_ARGS__})), __VA_ARGS__},
+      REX_PF_RUNS
+#undef REX_PF_RUN_AT
+  };
+  std::array<rex::runahead::Rule, std::size(at)> rules{};
+  static_assert(std::size(at) <= rex::runahead::Rule::kMost);
+  for (size_t k = 0; k < std::size(at); ++k) {
+    rex::runahead::Rule& r = rules[k];
+    const int n = at[k][0];
+    if (n < 5 || n - 4 > int(rex::runahead::Rule::kOffsets)) throw "a run rule with no offset or too many";
+    r.step = at[k][1], r.count = uint16_t(at[k][2]), r.skip = uint16_t(at[k][3]), r.mode = uint8_t(at[k][4]), r.offsets = uint8_t(n - 4);
+    for (int o = 0; o < n - 4; ++o) r.off[o] = int16_t(at[k][5 + o]);
+  }
+  return rules;
+}();
+[[maybe_unused]] static const bool g_runahead_rules = (rex::runahead::Rules(kRunRules.data(), uint32_t(kRunRules.size())), true);
+#endif
 
 #include "cpu/banjo_enhancements.h"
 #include "me/me_verify.h"
 
+#if defined(RENUT_HOT_NATIVES_O3)  // (2026-12-16) the hand-written natives at -O3 whatever the hot units' options (CMake RENUT_HOT_NATIVES_O3)
+#pragma GCC push_options
+#pragma GCC optimize("O3", "tree-pre")
+#endif
 #include "cpu/hot/banjo_hand_natives.h"  // the hand-written natives the copies ask first (hot/hand.txt)
+#if defined(RENUT_HOT_NATIVES_O3)
+#pragma GCC pop_options
+#endif
 #include "cpu/hot/banjo_merged_loads.h"  // port 438: the merged vector loads' helpers (and their PC check)
 // Game-code idea 4 (2026-12-09): the hand-picked copies mark their store cards per run of stores to a page, as the
 // bulk shards do (cpu/banjo_hot_card_runs.h; CMake RENUT_HAND_CARD_RUNS, on with SASRT_HOT_CARD_RUNS). They are
@@ -160,6 +217,13 @@ REXCVAR_DEFINE_INT32(sasrt_test_vmx_fuzz, 0, "Banjo/Enhancements",
 REXCVAR_DEFINE_STRING(ssasr_diag_watch_hooks, "", "SSASR/Diagnostics",
                       "Diagnostics (PC builds): native copies (sub_ names, comma-separated) whose calls are watched: "
                       "each guest thread's first call logged, and any call made while another thread is inside it")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 982 (rr6-nx's sync, 2026-12-19): copies switched off by address range, one key for a test that needs many off (a
+// toml with ~1,700 per-copy keys made Ridge Racer 6 crawl in Ryujinx). app/src/cpu/native_off_ranges.h reads it.
+REXCVAR_DEFINE_STRING(banjo_cpu_native_off_ranges, "", "Banjo/Enhancements",
+                      "Native copies switched off by the guest address of their function: comma-separated LO-HI ranges "
+                      "(both ends included) or single addresses, hexadecimal (0x / sub_ allowed). Empty: none (each copy's "
+                      "own key decides, as before)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_STRING(banjo_hot_guard_keep, "", "Banjo/Enhancements",
                       "The guard: functions (comma-separated guest addresses or sub_ names) whose native copy it never "
@@ -350,6 +414,29 @@ void Checked(bool same, uint32_t e1) {
 }
 }  // namespace banjo::hot::merged_loads
 #endif
+
+// Port of the SDK library natives of Project Gotham Racing 4 (tools/port_natives.py; cpu/hot/sdk/katamari_sdk_natives.h): their
+// group switch, a bit a group, set = off: 1 C runtime, 2 maths, 4 printf, 8 XAudio sample loops, 16 XAudio glue, 32 Direct3D-side.
+// The word is read at the first call of any of them (banjo_cpu_enhancements off turns them all off, as the other natives). The
+// whole set is also a build switch: CMake RENUT_KATAMARI_SDK_NATIVES.
+REXCVAR_DEFINE_INT32(katamari_sdk_natives_off, 0, "Katamari/Enhancements",
+                     "The XDK library natives ported from Project Gotham Racing 4 (C runtime, XAudio, XAudio2 / XMA, Direct3D's "
+                     "XGraphics: the functions that are the same instructions in this game), switched off a group a bit: 1 C "
+                     "runtime, 2 maths, 4 printf and parsing, 8 XAudio sample loops, 16 XAudio glue, 32 Direct3D-side (63: all). "
+                     "Checked by the guards of the hooks that contain them")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+namespace banjo::renut_gpu {
+int g_katamari_sdk_off = -1;  // -1: not read yet
+int KatamariSdkInit() {
+  int word = int(REXCVAR_GET(katamari_sdk_natives_off)) & 63;
+  if (!banjo::EnhancementActive(banjo::EnhancementGroup::kCpu, true)) word = 63;
+  if (g_katamari_sdk_off < 0) {
+    g_katamari_sdk_off = word;
+    REXLOG_INFO("[hot] SDK library natives ported from PGR4 (katamari_sdk_natives_off): groups off {:#x}", word);
+  }
+  return g_katamari_sdk_off;
+}
+}  // namespace banjo::renut_gpu
 
 namespace banjo::hand {
 
@@ -657,6 +744,12 @@ void WriteCounts() {
 
 }  // namespace
 
+// pgr4-nx (2026-12-16; blur-nx 2026-11-16): banjo_hot_guest.h. The natives the guard cannot compare decline while a guarded
+// call runs on this thread, so the guard compares the exact copy with the original and they run only outside the compares.
+#if BANJO_HOT_GUARD_FORMS
+bool GuardBusy() noexcept { return Thread().depth != 0; }
+#endif
+
 Hook::Hook(const char* name_, const char* key_, PPCFunc* orig_, void (*native_)(PPCContext&, uint8_t*),
            void (*native_logged_)(PPCContext&, uint8_t*, Logged&),
            void (*reference_logged_)(PPCContext&, uint8_t*, Logged&), void (*native_counted_)(PPCContext&, uint8_t*),
@@ -937,12 +1030,35 @@ void Watched(HookWatch& w, Hook& h, PPCContext& ctx, uint8_t* base) {
   w.inside.fetch_sub(1, std::memory_order_acq_rel);
 }
 
+namespace {
+// Port 982: banjo_cpu_native_off_ranges: is this hook's function in a listed range? (The list read once.) The function's
+// address: its sub_ name, else (a named function) the first guest code range the copy was made from.
+bool OffByRange(const Hook& h) {
+  static const OffRanges ranges = [] {
+    OffRanges r = ParseOffRanges(REXCVAR_GET(banjo_cpu_native_off_ranges));
+    if (!r.ranges.empty() || r.skipped)
+      REXLOG_INFO("[hot] banjo_cpu_native_off_ranges: {} range(s), {} item(s) that did not read", r.ranges.size(),
+                  r.skipped);
+    return r;
+  }();
+  if (ranges.ranges.empty()) return false;
+  uint32_t address = 0;
+  if (h.name && std::string_view(h.name).rfind("sub_", 0) == 0) {
+    OffRanges one = ParseOffRanges(h.name);
+    if (!one.ranges.empty()) address = one.ranges[0].first;
+  }
+  if (!address && h.code && h.code_ranges) address = h.code[0].address;
+  return address && InOffRanges(ranges, address);
+}
+}  // namespace
+
 uint8_t InitHook(Hook& h, uint8_t* base) {
   StartVmxFuzzOnce();
   g_poison_dead.store(REXCVAR_GET(banjo_hot_poison_dead), std::memory_order_relaxed);  // sasrt-nx (2026-11-12; port 121)
   // May run on several threads at once for the first call: every one of them stores the same values.
   bool on = banjo::EnhancementActive(banjo::EnhancementGroup::kCpu, h.own());
   if (on && h.bulk && !REXCVAR_GET(banjo_cpu_native_bulk)) on = false;
+  if (on && OffByRange(h)) on = false;  // port 982
   if (on && !GuestCodeMatches(h, base)) on = false;
   const bool verify = REXCVAR_GET(banjo_cpu_verify);
   // pokersmash-nx (2026-11-25, its handoff): the poison follows only an unguarded run of a copy (the hook's direct and
@@ -1542,6 +1658,39 @@ extern "C" void RexStackRangeBroken(unsigned long long r1) noexcept {
   static std::atomic<int> n{0};
   if (const int k = n.fetch_add(1); k < 20)
     REXLOG_WARN("[late forms] r1 is {:016X}: not a stack in [0x10000, 0x7F000000) aligned to 16 (RENUT_STACK_RANGE=OFF for this game)", r1);
+}
+// tools/stack_vectors.py (game-code idea 268): a vector's stack address from r1 and by its register; a float from the vector and from the stack.
+// How many were compared (several threads count without a lock: about right): said every 30 seconds, as a check that looks at nothing is silent too.
+extern "C" unsigned long long g_rex_stack_vectors_compared = 0, g_rex_stack_lanes_compared = 0;
+static std::atomic<int> g_late_forms_differences{0};
+namespace banjo {
+void LateFormsTell() {  // from ApplyMasterSwitches
+  hot::StartBackground([](void*) {  // (a std::thread here ended the Switch's build at its start, as that function's comment says)
+    for (;;) {
+      std::this_thread::sleep_for(std::chrono::seconds(30));
+      REXLOG_INFO("[late forms] compared so far: {} stack vectors' addresses, {} lanes and words read from a vector; {} differences", g_rex_stack_vectors_compared,
+                  g_rex_stack_lanes_compared, g_late_forms_differences.load(std::memory_order_relaxed));
+    }
+  }, nullptr);
+}
+}  // namespace banjo
+extern "C" void RexStackVectorMismatch(unsigned by_r1, unsigned by_register) noexcept {
+  static std::atomic<int> n{0};
+  g_late_forms_differences.fetch_add(1, std::memory_order_relaxed);
+  if (const int k = n.fetch_add(1); k < 20)
+    REXLOG_WARN("[late forms] a stack vector is at {:08X}, not at {:08X} (RENUT_STACK_VECTORS=OFF for this game)", by_register, by_r1);
+}
+extern "C" void RexStackLaneMismatch(double lane, double loaded) noexcept {
+  static std::atomic<int> n{0};
+  g_late_forms_differences.fetch_add(1, std::memory_order_relaxed);
+  if (const int k = n.fetch_add(1); k < 20)
+    REXLOG_WARN("[late forms] a float read from a vector just stored is {}, in the stack {} (RENUT_STACK_VECTORS=OFF for this game)", lane, loaded);
+}
+extern "C" void RexStackWordMismatch(unsigned lane, unsigned loaded) noexcept {  // game-code idea 273
+  static std::atomic<int> n{0};
+  g_late_forms_differences.fetch_add(1, std::memory_order_relaxed);
+  if (const int k = n.fetch_add(1); k < 20)
+    REXLOG_WARN("[late forms] a word read from a vector just stored is {:08X}, in the stack {:08X} (RENUT_STACK_VECTORS=OFF for this game)", lane, loaded);
 }
 extern "C" void RexCardWindowStore(unsigned ea) noexcept {
   static std::atomic<int> n{0};

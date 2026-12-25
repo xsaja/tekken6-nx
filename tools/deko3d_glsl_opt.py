@@ -1300,13 +1300,21 @@ def _fc_id(r):
     return 950 + r if r < 8 else 1300 + r
 
 
+# Port 861 (watchdogs-nx 6382280f, its `_fc_raw_uses_ok`): the allowed-use patterns below began with '^', and Pattern.match(text, pos)
+# does not treat pos as a line start: '^' holds only at the text's start or after a newline, so after a variable's name it
+# never did, and a raw >> 16u / >> 13u read with ANY use was refused (the fold of the unmasked forms ran only for a read
+# nobody used). RENUT_GLSL_FETCHCONV_RAW=0: the old answer (refuse when there is any use) for a package made as before.
+FETCHCONV_RAW = os.environ.get('RENUT_GLSL_FETCHCONV_RAW', '1') != '0'
+_FC_RAW_ALLOW_SIGNS = re.compile(r'(?: & (?:15|1|2|4|8)u\b| >> [123]u\) & 1u)')
+_FC_RAW_ALLOW_GAMMA = re.compile(r'(?: & (?:7|1|2|4)u\b| >> [12]u\) & 1u)')
+
+
 def _fc_raw_uses_ok(text, decl_end, var, is_signs):
     """Ensure raw shifted variable only has its low 4 (signs) or low 3 (gamma) bits read."""
     pat = re.compile(r'\b' + re.escape(var) + r'\b')
-    allow = (re.compile(r'^(?: & (?:15|1|2|4|8)u\b| >> [123]u\) & 1u)') if is_signs else
-             re.compile(r'^(?: & (?:7|1|2|4)u\b| >> [12]u\) & 1u)'))
+    allow = _FC_RAW_ALLOW_SIGNS if is_signs else _FC_RAW_ALLOW_GAMMA
     for u in pat.finditer(text, decl_end):
-        if not allow.match(text, u.end()):
+        if not FETCHCONV_RAW or not allow.match(text, u.end()):
             return False
     return True
 
@@ -3774,6 +3782,92 @@ def pass_dmc_pwl_fast(text):
     return text
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# pass: pwl_exact - watchdogs-nx 3c02292f (its Wave 11, "0-ULP PWL"): the same PWL gamma blocks as dmc_pwl_fast, as the
+# equal expressions the shader's own arithmetic allows, so the answer is bit for bit the console's (what this pass keeps
+# and dmc_pwl_fast does not).
+#   decode: the block's x * 261120 * scale + offset is fl(x * 255) * m + off with m = 1, 2, 4, 8 and off = 0, -64, -256, -1024
+#   (261120 = 255 * 1024 and the scales are m / 1024: powers of two, exact), and the four lines meet at the thresholds
+#   (x255 = 64, 96, 192), so their largest is the segment's value: max(x255, fma(x255, 2, -64), fma(x255, 4, -256),
+#   fma(x255, 8, -1024)); trunc(t * s) is 0 below 256, 1 up to 512 and t / 128 above.
+#   encode: mix(mix(mix(t, (t + 64) / 2, t >= 64), (t + 256) / 4, t >= 128), (t + 1024) / 8, t >= 512) is the smallest of
+#   t, (t + 64) / 2, (t + 256) / 4, (t + 1024) / 8 (concave), each the one fma(t, 1/2^k, 32 * 2^k...) rounds once.
+# Checked over EVERY float of [0, 1] (tools/tests/pwl_exact_check.py --full: 0 of 1,065,353,217 differ, decode and encode).
+# On unless RENUT_GLSL_PWL_EXACT=0 when the package is made (every PWL shader's text changes: its DKSH keys with it).
+PWL_EXACT = os.environ.get('RENUT_GLSL_PWL_EXACT', '1') != '0'
+_PWL_DEC_EXACT_FN = (
+    'float dk_pwl_dec_exact(float v)\n'
+    '{\n'
+    '    float x = clamp(v, 0.0, 1.0);\n'
+    '    float x255 = x * 255.0;\n'
+    '    float t = max(max(x255, fma(x255, 2.0, -64.0)), max(fma(x255, 4.0, -256.0), fma(x255, 8.0, -1024.0)));\n'
+    '    float tr = dk_sel(t >= 512.0, trunc(t * 0.0078125), dk_sel(t >= 256.0, 1.0, 0.0));\n'
+    '    return (t + tr) * 0.000977517105638980865478515625;\n'
+    '}\n\n'
+)
+_PWL_ENC_EXACT_FN = (
+    'vec3 dk_pwl_enc_exact(vec3 v)\n'
+    '{\n'
+    '    vec3 t = clamp(v, vec3(0.0), vec3(1.0)) * 1024.0;\n'
+    '    vec3 r = min(min(t, fma(t, vec3(0.5), vec3(32.0))), min(fma(t, vec3(0.25), vec3(64.0)), '
+    'fma(t, vec3(0.125), vec3(128.0))));\n'
+    '    return r * vec3(0.0039215688593685626983642578125);\n'
+    '}\n\n'
+)
+_PWL_ENC_RE = re.compile(
+    r'vec3 (_\d+) = clamp\(([^;]+), vec3\(0\.0\), vec3\(1\.0\)\) \* 1024\.0;\s*'
+    r'vec3 (_\d+) = mix\(mix\(mix\(\1, \(\1 \+ vec3\(64\.0\)\) \* vec3\(0\.5\), greaterThanEqual\(\1, vec3\(64\.0\)\)\), '
+    r'\(\1 \+ vec3\(256\.0\)\) \* vec3\(0\.25\), greaterThanEqual\(\1, vec3\(128\.0\)\)\), '
+    r'\(\1 \+ vec3\(1024\.0\)\) \* vec3\(0\.125\), greaterThanEqual\(\1, vec3\(512\.0\)\)\) \* '
+    r'vec3\(0\.0039215688593685626983642578125\);'
+)
+
+
+def _only_in(text, name, times):
+    """True when the temporary `name` occurs exactly `times` times in the whole shader (all inside the block replaced)."""
+    return len(re.findall(r'\b' + re.escape(name) + r'\b', text)) == times
+
+
+def pass_pwl_exact(text):
+    """Bit-exact branchless PWL gamma decode (the texture-fetch block of renutPWLGammaToLinear) and encode, in place of the
+    blocks' nested selects. A block is replaced only when every temporary it defines is used inside it and nowhere else
+    (a clamp or compare another statement reads would be left undefined). RENUT_GLSL_PWL_EXACT=0: the shader as it was."""
+    if not PWL_EXACT:
+        return text
+    dec_done = enc_done = False
+    original = text
+    if '261120.0' in text and 'dk_pwl_dec_exact' not in text and 'dk_pwl_srgb' not in text:
+        for m in list(_PWL_BLOCK_RE.finditer(text)):
+            v_clamp, v_in, v_b3, v_b4, v_b5, v_s, v_t = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6), m.group(7)
+            use_pat = f'(({v_t} + trunc({v_t} * {v_s})) * 0.000977517105638980865478515625)'
+            if use_pat not in text:
+                continue
+            # the clamp: decl + three compares + the offset line's product = 5; each bool: decl + scale + offset = 3
+            if not (_only_in(text, v_clamp, 5) and _only_in(text, v_b3, 3) and _only_in(text, v_b4, 3) and
+                    _only_in(text, v_b5, 3) and _only_in(text, v_s, 3) and _only_in(text, v_t, 3)):
+                continue
+            text = text.replace(m.group(0), f'float {v_t} = dk_pwl_dec_exact({v_in});', 1)
+            text = text.replace(use_pat, v_t, 1)
+            dec_done = True
+    if ('greaterThanEqual(' in text and '0.0039215688593685626983642578125' in text and 'dk_pwl_enc_exact' not in text):
+        snapshot = text
+
+        def _enc_sub(m):
+            nonlocal enc_done
+            v_tmp, v_in, v_out = m.group(1), m.group(2), m.group(3)
+            if not _only_in(snapshot, v_tmp, 8):
+                return m.group(0)
+            enc_done = True
+            return f'vec3 {v_out} = dk_pwl_enc_exact({v_in});'
+
+        text = _PWL_ENC_RE.sub(_enc_sub, text)
+    if not dec_done and not enc_done:
+        return original
+    helpers = (_PWL_DEC_EXACT_FN if dec_done else '') + (_PWL_ENC_EXACT_FN if enc_done else '')
+    with_fn = insert_before_main(text, helpers)
+    return with_fn if with_fn != text else original
+
+
 # ssasr-nx (2026-12-01, the Sunshine Tour shader work; the user: "do 1 and 4 ... also come up with 3 other exact ones to do
 # with translator overhead"): passes layers (A/B 330), fltneg (331), scaledsize (332) and rcptab (333). Each reads a
 # constant render/draw.cpp SasrtSpecWordsOf sets only where it is exact; 0 (the default) keeps the shader as it was.
@@ -4666,6 +4760,271 @@ def pass_nan7e3(text):
     return text.replace(old, '    // pgr3 nan7e3: NaN -> 0 by the clamp itself (FMNMX / .SAT)\n', 1)
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# pass: jumpsel (pgr3-nx, 2026-12-15)
+
+class _JumpTree:
+    """A jump counter's value as a decision tree: ('k', 23), ('b', atom, tree, tree) with atom the name of a bool."""
+
+    @staticmethod
+    def atoms(t, out=None):
+        out = [] if out is None else out
+        if t[0] == 'b':
+            if t[1] not in out:
+                out.append(t[1])
+            _JumpTree.atoms(t[2], out)
+            _JumpTree.atoms(t[3], out)
+        return out
+
+    @staticmethod
+    def value(t, env):
+        while t[0] == 'b':
+            t = t[2] if env[t[1]] else t[3]
+        return t[1]
+
+
+def _jump_expr(table, atoms):
+    """The shortest condition over 'atoms' (bool variables) that is true exactly where 'table' (a list over their 2^n
+    settings, atom k being bit k) is; None when none of the small forms is it."""
+    n = len(atoms)
+    if all(table):
+        return 'true'
+    if not any(table):
+        return 'false'
+    lit = []
+    for k in range(n):
+        v = [bool(i >> k & 1) for i in range(1 << n)]
+        lit += [(atoms[k], v), ('(!' + atoms[k] + ')', [not x for x in v])]
+    for e, v in lit:
+        if v == table:
+            return e
+    for a in range(len(lit)):
+        for c in range(a + 1, len(lit)):
+            for op, f in ((' && ', lambda x, y: x and y), (' || ', lambda x, y: x or y)):
+                if [f(x, y) for x, y in zip(lit[a][1], lit[c][1])] == table:
+                    return '(' + lit[a][0] + op + lit[c][0] + ')'
+    for a in range(len(lit)):
+        for c in range(a + 1, len(lit)):
+            for d in range(len(lit)):
+                for o1, f1 in ((' && ', lambda x, y: x and y), (' || ', lambda x, y: x or y)):
+                    for o2, f2 in ((' && ', lambda x, y: x and y), (' || ', lambda x, y: x or y)):
+                        if [f2(f1(x, y), z) for x, y, z in zip(lit[a][1], lit[c][1], lit[d][1])] == table:
+                            return '((' + lit[a][0] + o1 + lit[c][0] + ')' + o2 + lit[d][0] + ')'
+    return None
+
+
+def pass_jumpsel(text):
+    """XenosRecomp's forward jumps inside straight code: a counter (`uint pc = dk_sel(c, 27u, 23u)`), set by one jump,
+    looked at by the next blocks (`if (pc <= 23u)`, `bool b = pc <= 25u`, `dk_sel(b, 29u, pc) <= 27u`). Each test is a
+    condition over the jumps' own conditions: the counter takes known values only. Here every such condition becomes a
+    bool where the counter was set, and each test the shortest expression over those bools that has the same truth table;
+    the counter itself then has no reader. An if / else that only sets the counter goes; one that only chooses between
+    two plain vectors (names, components, numbers) becomes dk_sel by component. The conditions are pure, so one worked
+    out where it was not before changes nothing. Exact."""
+    num = r'(\d+)u'
+
+    def body(b):
+        if not re.search(r'<= \d+u\b', b) or 'dk_sel(' not in b:
+            return b
+        trees, bools = {}, {}  # counter: tree; bool: (table, atoms)
+        fresh = [0]
+
+        def strip(e):
+            e = e.strip()
+            while e.startswith('(') and matching(e, 0, '(', ')') == len(e) - 1:
+                e = e[1:-1].strip()
+            return e
+
+        def args(e):  # the three arguments of a whole dk_sel(...)
+            if not e.startswith('dk_sel(') or matching(e, 6, '(', ')') != len(e) - 1:
+                return None
+            out, depth, at = [], 0, 7
+            for i in range(7, len(e) - 1):
+                if e[i] in '([':
+                    depth += 1
+                elif e[i] in ')]':
+                    depth -= 1
+                elif e[i] == ',' and depth == 0:
+                    out.append(e[at:i])
+                    at = i + 1
+            out.append(e[at:len(e) - 1])
+            return [x.strip() for x in out] if len(out) == 3 else None
+
+        def cond_tree(c, yes, no):  # yes where the known bool c holds, else no
+            c = strip(c)
+            neg = False
+            while c.startswith('!'):
+                neg, c = not neg, strip(c[1:])
+            if c not in bools:
+                return None
+            table, atoms = bools[c]
+
+            def build(k, i):
+                if k == len(atoms):
+                    return yes if table[i] != neg else no
+                a, z = build(k + 1, i | 1 << k), build(k + 1, i)
+                return a if a == z else ('b', atoms[k], a, z)
+            return build(0, 0)
+
+        def new_atom(c, pre, ind):
+            name = f'dk_j{fresh[0]}'
+            fresh[0] += 1
+            pre.append(f'{ind}bool {name} = {c};')
+            bools[name] = ([False, True], [name])
+            return name
+
+        def tree_of(e, pre, ind):  # pre None: no new conditions
+            e = strip(e)
+            m = re.fullmatch(num, e)
+            if m:
+                return ('k', int(m.group(1)))
+            if e in trees:
+                return trees[e]
+            a = args(e)
+            if not a:
+                return None
+            yes, no = tree_of(a[1], pre, ind), tree_of(a[2], pre, ind)
+            if yes is None or no is None:
+                return None
+            t = cond_tree(a[0], yes, no)
+            if t is None and pre is not None:
+                t = cond_tree(new_atom(a[0], pre, ind), yes, no)
+            return t
+
+        def test(e):  # `X <= Nu`, `X == Nu`, `X != Nu` of a counter: (table, atoms)
+            m = re.fullmatch(r'(.*) (<=|==|!=|<|>|>=) ' + num, strip(e), re.S)
+            if not m:
+                return None
+            t = tree_of(m.group(1), None, '')
+            if t is None or t[0] == 'k':
+                return None
+            atoms, k, op = _JumpTree.atoms(t), int(m.group(3)), m.group(2)
+            if len(atoms) > 5:
+                return None
+            out = []
+            for i in range(1 << len(atoms)):
+                v = _JumpTree.value(t, {a: bool(i >> j & 1) for j, a in enumerate(atoms)})
+                out.append({'<=': v <= k, '==': v == k, '!=': v != k, '<': v < k, '>': v > k, '>=': v >= k}[op])
+            # the atoms it does not depend on
+            for j in range(len(atoms) - 1, -1, -1):
+                if all(out[i] == out[i ^ (1 << j)] for i in range(len(out))):
+                    out = [out[i] for i in range(len(out)) if not i >> j & 1]
+                    atoms = atoms[:j] + atoms[j + 1:]
+            return out, atoms
+
+        plain = re.compile(r'(?:_\d+(?:\.[xyzw]{1,4})?|-?\d+\.\d+(?:e[-+]?\d+)?|\(-\d+\.\d+\)|vec[234]\([^()]*(?:vec2\([^()]*\)\.[xyzw][^()]*)*\))')
+
+        def comps(e, n):  # a plain vector's components, as texts
+            e = strip(e)
+            if re.fullmatch(r'_\d+', e):
+                return [f'{e}.{c}' for c in 'xyzw'[:n]]
+            m = re.fullmatch(r'vec' + str(n) + r'\((.*)\)', e, re.S)
+            if not m or matching(e, 4, '(', ')') != len(e) - 1:
+                return None
+            parts, depth, at, inner = [], 0, 0, m.group(1)
+            for i, c in enumerate(inner + ','):
+                if c == '(':
+                    depth += 1
+                elif c == ')':
+                    depth -= 1
+                elif c == ',' and depth == 0:
+                    parts.append(inner[at:i].strip())
+                    at = i + 1
+            out = []
+            for q in parts:
+                mm = re.fullmatch(r'vec([234])\((-?\d+\.\d+)\)\.([xyzw])', q)
+                if mm:
+                    q = mm.group(2)
+                if not re.fullmatch(r'_\d+\.[xyzw]|-?\d+\.\d+(?:e[-+]?\d+)?|\(-\d+\.\d+\)', q):
+                    return None
+                out.append(q)
+            return out if len(out) == n else None
+
+        lines = b.split('\n')
+        out = []
+        i = 0
+        changed = False
+        while i < len(lines):
+            line = lines[i]
+            ind = line[:len(line) - len(line.lstrip())]
+            m = re.fullmatch(r'\s*uint (_\d+) = (.*);', line)
+            if m and 'dk_sel(' in m.group(2):
+                pre = []
+                t = tree_of(m.group(2), pre, ind)
+                if t is not None and t[0] == 'b':
+                    out += pre
+                    trees[m.group(1)] = t
+                    out.append(line)
+                    i += 1
+                    continue
+            # `uint V;` then an if / else that only sets it
+            m = re.fullmatch(r'\s*uint (_\d+);', line)
+            if m and i + 8 < len(lines) and re.fullmatch(r'\s*if \((.*)\)', lines[i + 1]):
+                c = re.fullmatch(r'\s*if \((.*)\)', lines[i + 1]).group(1)
+                v = m.group(1)
+                a1 = re.fullmatch(r'\s*' + v + r' = (.*);', lines[i + 3])
+                a2 = re.fullmatch(r'\s*' + v + r' = (.*);', lines[i + 7])
+                shape = [lines[i + k].strip() for k in (2, 4, 5, 6, 8)] == ['{', '}', 'else', '{', '}']
+                r = test(c) if shape and a1 and a2 else None
+                if r:
+                    e = _jump_expr(*r)
+                    pre = []
+                    save, count = dict(bools), fresh[0]
+                    t1, t2 = tree_of(a1.group(1), pre, ind), tree_of(a2.group(1), pre, ind)
+                    if e and t1 is not None and t2 is not None:
+                        key = f'dk_j{fresh[0]}'
+                        fresh[0] += 1
+                        bools[key] = r
+                        t = cond_tree(key, t1, t2)
+                        out += pre
+                        trees[v] = t
+                        out.append(f'{ind}uint {v} = dk_sel({e}, {a1.group(1)}, {a2.group(1)});')
+                        i += 9
+                        changed = True
+                        continue
+                    bools.clear()
+                    bools.update(save)
+                    fresh[0] = count
+            m = re.fullmatch(r'\s*bool (_\d+) = (.*);', line)
+            if m:
+                r = test(m.group(2))
+                if r:
+                    e = _jump_expr(*r)
+                    if e:
+                        bools[m.group(1)] = r
+                        out.append(f'{ind}bool {m.group(1)} = {e};')
+                        i += 1
+                        changed = True
+                        continue
+            m = re.fullmatch(r'(\s*if \()(.*)(\))', line)
+            if m:
+                r = test(m.group(2))
+                e = _jump_expr(*r) if r else None
+                if e:
+                    line = m.group(1) + e + m.group(3)
+                    changed = True
+            # `vecN V;` then an if / else that only chooses between two plain vectors, on a bool of a counter
+            m = re.fullmatch(r'\s*vec([234]) (_\d+);', line)
+            if m and i + 8 < len(lines):
+                c = re.fullmatch(r'\s*if \((_\d+)\)', lines[i + 1])
+                v, n = m.group(2), int(m.group(1))
+                a1 = re.fullmatch(r'\s*' + v + r' = (.*);', lines[i + 3])
+                a2 = re.fullmatch(r'\s*' + v + r' = (.*);', lines[i + 7])
+                if c and c.group(1) in bools and a1 and a2 and \
+                        [lines[i + k].strip() for k in (2, 4, 5, 6, 8)] == ['{', '}', 'else', '{', '}']:
+                    p1, p2 = comps(a1.group(1), n), comps(a2.group(1), n)
+                    if p1 and p2:
+                        parts = [x if x == y else f'dk_sel({c.group(1)}, {x}, {y})' for x, y in zip(p1, p2)]
+                        out.append(f'{ind}vec{n} {v} = vec{n}({", ".join(parts)});')
+                        i += 9
+                        changed = True
+                        continue
+            out.append(line)
+            i += 1
+        return '\n'.join(out) if changed else b
+    return map_main(text, body)
+
+
 _SA_TYPES = r'(?:float|vec[234]|int|ivec[234]|uint|uvec[234]|bool|bvec[234])'
 _SA_DEF = re.compile(r'^(\s*)(' + _SA_TYPES + r') (_\d+) = (.*);$')
 _SA_ATOM = re.compile(r'(?:(_\d+)(?:\.[xyzw]{1,4})?|-?\d+\.\d+(?:e[-+]?\d+)?|-?\d+u?|true|false|'
@@ -5096,9 +5455,160 @@ def pass_selconst(text):
     return map_main(text, until_fixed)
 
 
+_MB_TAP = re.compile(r'\n        if \(true\)\n        \{\n            vec4 _\d+ = texture\(dk_tex_b0, ')
+_MB_ELSE = re.compile(r'\n        else\n        \{\n            (_\d+) = ([^;\n]+);\n        \}')
+_MB_SHADERS = {'8E42C2E76F489581'}
+
+
+def pass_mbhalf(text, name=None):
+    """pgr3-nx (2026-12-03, the shader round's item 48 and the game menu's Motion blur row; NOT exact unless constant
+    1420 is 0): PGR3's motion blur (ps_8E42C2E76F489581, one full-screen draw, 2.6 ms of the London race's GPU frame)
+    takes 10 taps along the pixel's motion, 1 to 5 steps of each of its two scales (taps z1 w1 z2 w2 z3 w3 z4 w4 z5 w5,
+    each Xenos-predicated `if (true)`), and averages them with the pixel itself, each weighted by its alpha's mark
+    (floor(alpha)). Constant 1420 (pgr3_motion_blur): 0 High, the shader as before (every predicate true); 1 Low, the
+    five taps w1 z2 w3 z4 w5 not fetched and weighing 0 (their predicate false, the value vec4(0)): z1 w2 z3 w4 z5, both
+    scales, every step once; 2 Off, no tap: the pixel alone (its own colour, the average of one)."""
+    if not name or name.upper() not in _MB_SHADERS or 'g_pgr3MbMode' in text:
+        return text
+    taps = [m.start() for m in _MB_TAP.finditer(text)]
+    if len(taps) != 10:
+        return text
+    low_drops = (1, 2, 5, 6, 9)
+    out = text
+    for k in range(9, -1, -1):  # from the end: the earlier offsets stay
+        at = taps[k]
+        e = _MB_ELSE.search(out, at)
+        nxt = taps[k + 1] if k + 1 < len(taps) else len(out)
+        if not e or e.start() > nxt:
+            return text
+        out = out[:e.start(2)] + 'vec4(0.0)' + out[e.end(2):]
+        head = '\n        if (true)'
+        if out[at:at + len(head)] != head:
+            return text
+        cond = 'g_pgr3MbMode == 0u' if k in low_drops else 'g_pgr3MbMode != 2u'
+        out = out[:at] + '\n        if (' + cond + ')' + out[at + len(head):]
+    decl = ('#ifndef SPIRV_CROSS_CONSTANT_ID_1420\n#define SPIRV_CROSS_CONSTANT_ID_1420 0u\n#endif\n'
+            'const uint g_pgr3MbMode = SPIRV_CROSS_CONSTANT_ID_1420;\n\n')
+    at = out.find('\nvoid main()')
+    if at < 0:
+        return text
+    return out[:at + 1] + decl + out[at + 1:]
+
+
+_RAWVIN_HELPERS = """uint dk_rw(uint i)
+{
+    uvec4 v = (i < 16u) ? ((i < 8u) ? ((i < 4u) ? dk_raw0 : dk_raw1) : ((i < 12u) ? dk_raw2 : dk_raw3)) : ((i < 24u) ? ((i < 20u) ? dk_raw4 : dk_raw5) : ((i < 28u) ? dk_raw6 : dk_raw7));
+    uint k = i & 3u;
+    return (k < 2u) ? ((k == 0u) ? v.x : v.y) : ((k == 2u) ? v.z : v.w);
+}
+vec4 dk_rn(vec4 x, float hi, float lo) { return fma(x, vec4(hi), x * lo); }
+vec4 dk_vin(uint s)
+{
+    uint f = s & 255u, w = (s >> 8u) & 31u;
+    uint a = dk_rw(w);
+    vec4 r;
+    if (f <= 4u)
+    {
+        r = vec4(uintBitsToFloat(a), (f > 1u) ? uintBitsToFloat(dk_rw((w + 1u) & 31u)) : 0.0, (f > 2u) ? uintBitsToFloat(dk_rw((w + 2u) & 31u)) : 0.0, (f > 3u) ? uintBitsToFloat(dk_rw((w + 3u) & 31u)) : 1.0);
+    }
+    else if (f <= 14u)
+    {
+        bool four = f >= 10u;
+        uint k = four ? (f - 10u) : (f - 5u);
+        uint b = four ? dk_rw((w + 1u) & 31u) : 0u;
+        if (k == 0u)
+        {
+            r = vec4(unpackHalf2x16(a), unpackHalf2x16(b));
+        }
+        else
+        {
+            vec4 u = vec4(uvec4(a & 65535u, a >> 16u, b & 65535u, b >> 16u));
+            vec4 i = vec4(ivec4(int(a << 16u) >> 16, int(a) >> 16, int(b << 16u) >> 16, int(b) >> 16));
+            r = (k == 1u) ? dk_rn(u, RN65535) : (k == 2u) ? max(dk_rn(i, RN32767), vec4(-1.0)) : (k == 3u) ? i : u;
+        }
+        if (!four)
+        {
+            r.z = 0.0;
+            r.w = 1.0;
+        }
+    }
+    else if (f <= 19u)
+    {
+        vec4 u = vec4(uvec4(a & 255u, (a >> 8u) & 255u, (a >> 16u) & 255u, a >> 24u));
+        vec4 i = vec4(ivec4(int(a << 24u) >> 24, int(a << 16u) >> 24, int(a << 8u) >> 24, int(a) >> 24));
+        r = (f == 15u || f == 19u) ? dk_rn(u, RN255) : (f == 16u) ? max(dk_rn(i, RN127), vec4(-1.0)) : (f == 17u) ? i : u;
+        if (f == 19u)
+        {
+            r = r.zyxw;
+        }
+    }
+    else if (f == 20u)
+    {
+        vec4 u = vec4(uvec4(a & 1023u, (a >> 10u) & 1023u, (a >> 20u) & 1023u, a >> 30u));
+        r = vec4(dk_rn(u, RN1023).xyz, dk_rn(u, RN3).w);
+    }
+    else
+    {
+        vec4 i = vec4(ivec4(int(a << 22u) >> 22, int(a << 12u) >> 22, int(a << 2u) >> 22, int(a) >> 30));
+        r = max(vec4(dk_rn(i, RN511).xyz, i.w), vec4(-1.0));
+    }
+    return r;
+}
+"""
+
+
+def _rawvin_helpers():
+    import struct
+
+    def f32(x):
+        return struct.unpack('<f', struct.pack('<f', x))[0]
+
+    def rn(m):
+        d = int(m.group(1))
+        hi = f32(1.0 / d)
+        return f'{hi!r}, {f32(1.0 / d - hi)!r}'
+    return re.sub(r'\bRN(\d+)\b', rn, _RAWVIN_HELPERS)
+
+
+def pass_rawvin(text):
+    """pgr3-nx (2026-12-15, pgr3_gpu_raw_vertex_inputs; constants 1430 + location, 0: as before): Maxwell fetches two vertex
+    attributes a clock whatever their size, and everything else of a vertex shader up to ~250 instructions costs nothing
+    beside that (measured: 1 to 2 inputs 1.28 clocks a vertex, 4 2.34, 8 4.54; outputs and arithmetic free). A vertex of
+    28 bytes in 8 attributes is 2 of 16 raw bytes, and the shader takes its elements out of them: constant 1430 + location
+    is the element's format (bits 0-7) and its first 32-bit word among the raw ones (8-12), bit 31 set; the raw attributes
+    are the shader's inputs after its own (render/pipeline.cpp AddRawVertexInputs, plume_deko3d's pipeline). The same bits
+    as the GPU's own fetch: integers are exact floats, a normalised one is x / d correctly rounded (fma(x, hi, x * lo) with
+    hi + lo = 1 / d: every value of every width checked), halves by the GPU's conversion."""
+    if 'dk_vin(' in text:
+        return text
+    head = re.search(r'^// banjo-dk .*\bvin=([0-9,]+)', text, re.M)
+    if not head:
+        return text
+    vin = [int(x) for x in head.group(1).split(',')]
+    inputs = re.findall(r'^layout\(location = (\d+)\) in (\w+) (in_var_\w+);', text, re.M)
+    if len(vin) < 3 or len(vin) + 8 > 32 or sorted(int(a) for a, _, _ in inputs) != list(range(len(vin))):
+        return text
+    inputs = [(vin[int(a)], n) for a, t, n in inputs if t == 'vec4']
+    at = text.find('\nvoid main()\n{\n')
+    if len(inputs) < 3 or at < 0:
+        return text
+    body = text[at:]
+    decls = text[:at]
+    if any(len(re.findall(r'\b' + n + r'\b', decls)) != 1 for _, n in inputs):  # read outside main
+        return text
+    decl = ''.join(f'#ifndef SPIRV_CROSS_CONSTANT_ID_{1430 + l}\n#define SPIRV_CROSS_CONSTANT_ID_{1430 + l} 0u\n#endif\n'
+                   f'const uint g_rv{l} = SPIRV_CROSS_CONSTANT_ID_{1430 + l};\n' for l, _ in sorted(inputs))
+    decl += ''.join(f'layout(location = {len(vin) + r}) in uvec4 dk_raw{r};\n' for r in range(8))
+    load = ''
+    for l, n in inputs:
+        body = re.sub(r'\b' + n + r'\b', f'dk_i{l}', body)
+        load += (f'    vec4 dk_i{l};\n    if (g_rv{l} != 0u)\n    {{\n        dk_i{l} = dk_vin(g_rv{l});\n    }}\n'
+                 f'    else\n    {{\n        dk_i{l} = {n};\n    }}\n')
+    start = len('\nvoid main()\n{\n')
+    return decls + '\n' + decl + _rawvin_helpers() + body[:start] + load + body[start:]
+
+
 SHADER_ROUND = ['nan7e3', 'selarm', 'negabs', 'dowhile2', 'switchif', 'vfetchbound']  # port 538 (pgr3-nx's round; selconst: tried, not kept)
-
-
 PASSES = [
     ('scalecodes', pass_scalecodes),
     ('scale1', pass_scale1),
@@ -5169,12 +5679,19 @@ PASSES = [
     ('selconst', pass_selconst),  # port 538 (pgr3-nx): exact but +0.63 % pixel code: not in DEFAULT
     ('clamp7e3', pass_clamp7e3),  # dishonored-nx (2026-10-31; port 106): constant 990, the last pixel pass
     ('nan7e3', pass_nan7e3),  # port 538 (pgr3-nx): after clamp7e3
+    ('jumpsel', pass_jumpsel),  # pgr3-nx (2026-12-15): the jump counters' tests, no constant
+    ('mbhalf', pass_mbhalf),  # pgr3-nx (2026-12-03): the motion blur's half taps, constant 1420 (0: as before)
+    ('pwl_exact', pass_pwl_exact),  # watchdogs-nx 3c02292f: bit-exact PWL decode / encode (RENUT_GLSL_PWL_EXACT=0: off)
     ('dmc_pwl_fast', pass_dmc_pwl_fast),  # dmc_devil-nx: DMC_GLSL_PWL_FAST=1 only (NOT exact), no constant
+    ('rawvin', pass_rawvin),  # pgr3-nx (2026-12-15): vertex elements out of raw 16-byte inputs, constants 1430-1461
     ('invariant', pass_invariant),  # dishonored-nx (2026-10-30; port 100): vertex shaders, no constant
 ]
 # banjo-nx (2026-10-21): scaled targets (648p / 900p): scale1 and fragscale (1x only) are not in the default.
 # Port 538: selconst (exact, +0.63 % pixel code on PGR3) and negabs (not exact where uam folds 0 * c) are not either.
 DEFAULT = ','.join(name for name, _ in PASSES if name not in ('scale1', 'fragscale', 'selconst', 'negabs'))
+# pgr3-nx runs negabs too, checked on its own shaders (its tools/glsl_pass_exclude.txt lists the eight it would change): not exact for
+# every game (0 * c for a negative, infinite or NaN constant c), so the base leaves it out of the default (port 794). mbhalf acts on
+# pgr3-nx's motion blur shader alone (its names in _MB_SHADERS).
 # Port 538 (pgr3-nx): RENUT_GLSL_OFF=name,... (or pgr3-nx's PGR3_GLSL_OFF) leaves any pass out of the default.
 _GLSL_OFF = set(p for v in ('RENUT_GLSL_OFF', 'PGR3_GLSL_OFF') for p in os.environ.get(v, '').split(',') if p)
 if _GLSL_OFF:
@@ -5186,8 +5703,12 @@ if _GLSL_OFF:
 # fetches through constant 975, render/draw.cpp SasrtPlainFetchMask's vs_entry).
 STAGE_OF = {'earlykill': 'frag', 'noearly': 'frag', 'facesign': 'frag', 'clipspec': 'vert', 'nofxaa': 'frag',
             'vsepi': 'vert', 'expwin': 'vert', 'expparts': 'vert', 'stack3d': 'frag', 'fetchendian': 'vert', 'expfmt': 'vert', 'skinonce': 'vert', 'bonesel': 'vert', 'aw4': 'vert', 'lightbranch': 'frag', 'nullps': 'frag', 'gpr32': 'frag', 'earlyz': 'frag', 'txq': 'frag', 'alpha': 'frag', 'alphamask': 'frag', 'earlyhoist': 'frag', 'tess': 'vert', 'vsout': 'vert', 'vszero': 'vert', 'pszero': 'frag', 'fixed16bias': 'frag'}
+STAGE_OF['pwl_exact'] = 'frag'  # watchdogs-nx 3c02292f
+STAGE_OF['rawvin'] = 'vert'  # pgr3-nx (2026-12-15)
 STAGE_OF['invariant'] = 'vert'  # dishonored-nx (port 100)
 STAGE_OF['clamp7e3'] = 'frag'  # dishonored-nx (port 106)
+STAGE_OF['jumpsel'] = 'frag'  # pgr3-nx (2026-12-15)
+STAGE_OF['mbhalf'] = 'frag'  # pgr3-nx (2026-12-03)
 STAGE_OF['twinsel'] = 'frag'  # banjo-nx (2026-11-23)
 STAGE_OF['rcpzero'] = 'frag'  # S4ep2-XBLA-nx
 STAGE_OF['dmc_pwl_fast'] = 'frag'  # dmc_devil-nx
@@ -5237,7 +5758,7 @@ def optimise(text, passes=DEFAULT, stage=None, name=None):
                 text = fn(text, stage)
             else:
                 text = fn(text, name) if fn in (pass_gpr32, pass_lightbranch, pass_nullps, pass_skinonce, pass_nofxaa,
-                                                pass_noearly, pass_twinsel) else fn(text)
+                                                pass_noearly, pass_twinsel, pass_mbhalf) else fn(text)
     return text
 
 

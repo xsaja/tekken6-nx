@@ -29,6 +29,8 @@
 #include "game_menu_fonts.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"  // port 540: MsaaPerMode / SmaaPerMode
 #include "game_menu_text.h"  // blur-nx (2026-11-18): the menu's text in the Xbox 360's twelve languages
+#include "tekken6_update.h"  // tekken6-nx (2026-12-22): the "update available" row
+#include "tekken6_save_backup.h"  // tekken6-nx (2026-12-22): the save backups' rows
 #if BANJO_RENUT_RENDERER
 namespace renut::gpu {
 std::string OverlayDiag();  // port 436 (Theft4-NX's U21): overlay/overlay_drawer.cpp, the presents that drew the menus
@@ -475,7 +477,149 @@ inline const RowText kControllersText[blur::kMenuLanguages] = {
     {"手柄", "打开 Switch 的手柄画面：连接第二个手柄、更改玩家顺序或拆分一对 Joy-Con。会先关闭菜单。"},
     {"控制器", "開啟 Switch 的控制器畫面：連接第二個控制器、變更玩家順序或拆分一對 Joy-Con。會先關閉選單。"},
 };
+// tekken6-nx (2026-12-22, from nfsmw-nx 2.0.0): the performance panels' two rows (tekken6_perf_panel.h).
+inline const RowText kPerfPanelsText[blur::kMenuLanguages] = {
+    {"Performance readout",
+     "FPS and the milliseconds of the game thread, the render thread and the GPU in a corner, during play. Changes at once."},
+    {"Mesures de performance",
+     "Les FPS et les millisecondes du thread du jeu, du thread de rendu et du GPU dans un coin, pendant le jeu. Effet immédiat."},
+    {"Leistungsanzeige",
+     "FPS und die Millisekunden von Spiel-Thread, Render-Thread und GPU in einer Ecke, während des Spiels. Gilt sofort."},
+    {"Indicatore di prestazioni",
+     "FPS e millisecondi del thread di gioco, del thread di rendering e della GPU in un angolo, durante il gioco. Effetto immediato."},
+    {"Indicador de rendimiento",
+     "FPS y milisegundos del hilo del juego, del hilo de render y de la GPU en una esquina, durante la partida. Se aplica al momento."},
+    {"Wskaźnik wydajności",
+     "FPS oraz milisekundy wątku gry, wątku renderowania i GPU w rogu, podczas gry. Działa od razu."},
+    {"Счётчик производительности",
+     "FPS и миллисекунды игрового потока, потока рендера и GPU в углу во время игры. Действует сразу."},
+    {"Indicador de desempenho",
+     "FPS e milissegundos da thread do jogo, da thread de renderização e da GPU num canto, durante o jogo. Aplica-se na hora."},
+    {"パフォーマンス表示",
+     "プレイ中、画面の隅にFPSと、ゲームスレッド・描画スレッド・GPUの処理時間（ミリ秒）を表示します。すぐに反映されます。"},
+    {"성능 표시",
+     "플레이 중 화면 구석에 FPS와 게임 스레드, 렌더 스레드, GPU의 처리 시간(밀리초)을 표시합니다. 바로 적용됩니다."},
+    {"性能显示",
+     "游戏中在角落显示FPS以及游戏线程、渲染线程和GPU的耗时（毫秒）。立即生效。"},
+    {"效能顯示",
+     "遊戲中在角落顯示FPS以及遊戲執行緒、繪製執行緒和GPU的耗時（毫秒）。立即生效。"},
+};
+inline const RowText kPerfWindowsText[blur::kMenuLanguages] = {
+    {"Profiler windows",
+     "With the performance readout on: two larger windows too, with a graph, frame pacing and thread CPU use. They cover part of the game."},
+    {"Fenêtres du profileur",
+     "Avec les mesures de performance : aussi deux grandes fenêtres avec un graphique, la régularité des images et l'usage CPU par thread. Elles couvrent une partie du jeu."},
+    {"Profiler-Fenster",
+     "Mit der Leistungsanzeige: zusätzlich zwei größere Fenster mit Diagramm, Bildtaktung und CPU-Last der Threads. Sie verdecken einen Teil des Spiels."},
+    {"Finestre del profiler",
+     "Con l'indicatore di prestazioni: anche due finestre più grandi con un grafico, la regolarità dei fotogrammi e l'uso CPU dei thread. Coprono parte del gioco."},
+    {"Paneles del profiler",
+     "Con el indicador de rendimiento activado: además dos ventanas grandes con gráfica, ritmo de fotogramas y uso de CPU por hilo. Tapan parte del juego."},
+    {"Okna profilera",
+     "Przy włączonym wskaźniku: także dwa większe okna z wykresem, rytmem klatek i użyciem CPU przez wątki. Zasłaniają część gry."},
+    {"Окна профилировщика",
+     "Вместе со счётчиком: ещё два больших окна с графиком, ритмом кадров и загрузкой CPU по потокам. Они закрывают часть игры."},
+    {"Janelas do profiler",
+     "Com o indicador de desempenho: também duas janelas maiores com gráfico, ritmo de quadros e uso de CPU por thread. Cobrem parte do jogo."},
+    {"プロファイラー画面",
+     "パフォーマンス表示がオンのとき、グラフ、フレーム間隔、スレッドごとのCPU使用率を示す大きな画面を2つ追加します。ゲーム画面の一部が隠れます。"},
+    {"프로파일러 창",
+     "성능 표시가 켜져 있을 때 그래프, 프레임 간격, 스레드별 CPU 사용률을 보여 주는 큰 창 두 개를 추가합니다. 게임 화면 일부를 가립니다."},
+    {"性能分析窗口",
+     "开启性能显示后，另外显示两个较大的窗口：图表、帧节奏和各线程的CPU占用。会遮挡部分游戏画面。"},
+    {"效能分析視窗",
+     "開啟效能顯示後，另外顯示兩個較大的視窗：圖表、影格節奏和各執行緒的CPU使用率。會遮住部分遊戲畫面。"},
+};
 constexpr const char* kControllersKey = "#controllers";  // an action row, as the controls tabs' reset
+
+// The user (2026-12-17): "Give an option in the in-game menu to edit the LFSG flow scale, and the resolution of the
+// generated frame for both handheld and docked invidually spereately": the three rows' text (renut_lsfg_flow,
+// renut_lsfg_height_handheld / _docked), in the menu's twelve languages.
+struct LsfgRowsText {
+  const char *flow, *flow_help, *full, *half, *quarter, *size, *size_help;
+};
+inline const LsfgRowsText kLsfgRowsText[blur::kMenuLanguages] = {
+    {"LSFG motion detail",
+     "How finely frame generation follows motion (its flow scale). Quarter: the lightest, the default. Half and Full "
+     "follow small and fast things better and cost more GPU work. Applies when this menu closes.",
+     "Full", "Half", "Quarter", "LSFG frame size",
+     "The size frame generation works at in this console mode. Smaller is less GPU work and a softer generated frame "
+     "(it is scaled up to the screen); the real frames are not changed. Never above the screen's own size. Applies "
+     "when this menu closes."},
+    {"Détail du mouvement LSFG",
+     "Finesse avec laquelle la génération d'images suit le mouvement (son échelle de flux). Quart : le plus léger, par "
+     "défaut. Moitié et Complet suivent mieux les objets petits ou rapides et demandent plus de travail au GPU. "
+     "Appliqué à la fermeture de ce menu.",
+     "Complet", "Moitié", "Quart", "Taille d'image LSFG",
+     "Taille à laquelle la génération d'images travaille dans ce mode de la console. Plus petit : moins de travail pour "
+     "le GPU et une image générée plus douce (elle est agrandie à l'écran) ; les images réelles ne changent pas. Jamais "
+     "au-dessus de la taille de l'écran. Appliqué à la fermeture de ce menu."},
+    {"LSFG-Bewegungsdetail",
+     "Wie fein die Zwischenbildberechnung Bewegung verfolgt (ihre Fluss-Skalierung). Viertel: am leichtesten, die "
+     "Voreinstellung. Halb und Voll folgen kleinen und schnellen Objekten besser und kosten mehr GPU-Arbeit. Gilt, "
+     "sobald dieses Menü geschlossen wird.",
+     "Voll", "Halb", "Viertel", "LSFG-Bildgröße",
+     "Die Größe, mit der die Zwischenbildberechnung in diesem Konsolenmodus arbeitet. Kleiner bedeutet weniger "
+     "GPU-Arbeit und ein weicheres erzeugtes Bild (es wird auf den Bildschirm hochskaliert); die echten Bilder bleiben "
+     "unverändert. Nie größer als der Bildschirm. Gilt, sobald dieses Menü geschlossen wird."},
+    {"Dettaglio del movimento LSFG",
+     "Con quale finezza la generazione di fotogrammi segue il movimento (la sua scala di flusso). Un quarto: la più "
+     "leggera, predefinita. Metà e Completa seguono meglio gli oggetti piccoli e veloci e richiedono più lavoro alla "
+     "GPU. Si applica alla chiusura di questo menu.",
+     "Completa", "Metà", "Un quarto", "Dimensione fotogramma LSFG",
+     "La dimensione a cui lavora la generazione di fotogrammi in questa modalità della console. Più piccola: meno lavoro "
+     "per la GPU e un fotogramma generato più morbido (viene ingrandito allo schermo); i fotogrammi reali non cambiano. "
+     "Mai oltre la dimensione dello schermo. Si applica alla chiusura di questo menu."},
+    {"Detalle de movimiento LSFG",
+     "Con qué finura la generación de fotogramas sigue el movimiento (su escala de flujo). Un cuarto: la más ligera, por "
+     "defecto. Mitad y Completa siguen mejor los objetos pequeños y rápidos y exigen más trabajo a la GPU. Se aplica al "
+     "cerrar este menú.",
+     "Completa", "Mitad", "Un cuarto", "Tamaño de fotograma LSFG",
+     "El tamaño al que trabaja la generación de fotogramas en este modo de la consola. Más pequeño: menos trabajo para "
+     "la GPU y un fotograma generado más suave (se amplía a la pantalla); los fotogramas reales no cambian. Nunca por "
+     "encima del tamaño de la pantalla. Se aplica al cerrar este menú."},
+    {"Szczegółowość ruchu LSFG",
+     "Jak dokładnie generowanie klatek śledzi ruch (skala przepływu). Ćwierć: najlżejsza, domyślna. Połowa i Pełna "
+     "lepiej śledzą małe i szybkie obiekty i wymagają więcej pracy GPU. Stosowane po zamknięciu tego menu.",
+     "Pełna", "Połowa", "Ćwierć", "Rozmiar klatki LSFG",
+     "Rozmiar, w jakim działa generowanie klatek w tym trybie konsoli. Mniejszy: mniej pracy GPU i bardziej miękka "
+     "wygenerowana klatka (jest skalowana do ekranu); prawdziwe klatki się nie zmieniają. Nigdy powyżej rozmiaru "
+     "ekranu. Stosowane po zamknięciu tego menu."},
+    {"Детализация движения LSFG",
+     "Насколько точно генерация кадров отслеживает движение (масштаб потока). Четверть: самый лёгкий вариант, по "
+     "умолчанию. Половина и Полная лучше отслеживают мелкие и быстрые объекты и требуют больше работы GPU. "
+     "Применяется при закрытии этого меню.",
+     "Полная", "Половина", "Четверть", "Размер кадра LSFG",
+     "Размер, в котором работает генерация кадров в этом режиме консоли. Меньше — меньше работы GPU и более мягкий "
+     "сгенерированный кадр (он растягивается до экрана); настоящие кадры не меняются. Не больше размера экрана. "
+     "Применяется при закрытии этого меню."},
+    {"Detalhe de movimento LSFG",
+     "Com que finura a geração de fotogramas segue o movimento (a sua escala de fluxo). Um quarto: a mais leve, "
+     "predefinida. Metade e Completa seguem melhor os objetos pequenos e rápidos e exigem mais trabalho da GPU. "
+     "Aplica-se ao fechar este menu.",
+     "Completa", "Metade", "Um quarto", "Tamanho do fotograma LSFG",
+     "O tamanho a que a geração de fotogramas trabalha neste modo da consola. Mais pequeno: menos trabalho da GPU e um "
+     "fotograma gerado mais suave (é ampliado para o ecrã); os fotogramas reais não mudam. Nunca acima do tamanho do "
+     "ecrã. Aplica-se ao fechar este menu."},
+    {"LSFG 動きの細かさ",
+     "フレーム生成が動きを追う細かさ（フロースケール）です。1/4：最も軽く、初期設定です。1/2 とフルは小さく速い物をよりよく追いますが、GPUの負荷が増えます。このメニューを閉じると適用されます。",
+     "フル", "1/2", "1/4", "LSFG フレームサイズ",
+     "この本体モードでフレーム生成が動作するサイズです。小さいほどGPUの負荷が減り、生成フレームはやわらかくなります（画面サイズに拡大されます）。実際のフレームは変わりません。画面のサイズを超えることはありません。このメニューを閉じると適用されます。"},
+    {"LSFG 움직임 세밀도",
+     "프레임 생성이 움직임을 얼마나 세밀하게 따라가는지(플로 스케일)입니다. 1/4: 가장 가볍고 기본값입니다. 1/2과 전체는 작고 빠른 물체를 더 잘 따라가지만 GPU "
+     "작업이 늘어납니다. 이 메뉴를 닫으면 적용됩니다.",
+     "전체", "1/2", "1/4", "LSFG 프레임 크기",
+     "이 본체 모드에서 프레임 생성이 작동하는 크기입니다. 작을수록 GPU 작업이 줄고 생성된 프레임이 더 부드러워집니다(화면 크기로 확대됨). 실제 프레임은 바뀌지 "
+     "않습니다. 화면 크기를 넘지 않습니다. 이 메뉴를 닫으면 적용됩니다."},
+    {"LSFG 运动细节",
+     "帧生成跟踪运动的精细程度（其光流比例）。四分之一：最轻，默认。二分之一和完整能更好地跟踪小而快的物体，但需要更多 GPU 工作。关闭此菜单后生效。",
+     "完整", "二分之一", "四分之一", "LSFG 帧尺寸",
+     "在此主机模式下帧生成工作的尺寸。越小 GPU 工作越少，生成的帧越柔和（会放大到屏幕）；真实帧不变。不会超过屏幕本身的尺寸。关闭此菜单后生效。"},
+    {"LSFG 動態細節",
+     "畫格生成追蹤動態的精細程度（其光流比例）。四分之一：最輕，預設。二分之一和完整能更好地追蹤小而快的物體，但需要更多 GPU 工作。關閉此選單後生效。",
+     "完整", "二分之一", "四分之一", "LSFG 畫格尺寸",
+     "在此主機模式下畫格生成運作的尺寸。越小 GPU 工作越少，生成的畫格越柔和（會放大到螢幕）；真實畫格不變。不會超過螢幕本身的尺寸。關閉此選單後生效。"},
+};
 
 // A row as two, one per console mode (the keys msaa_level_handheld / _docked, banjo_renut_smaa_handheld / _docked): each
 // its own value, both with the single row's default (the per-mode keys' defaults are the single keys'). Only when the
@@ -571,8 +715,19 @@ std::vector<Setting> MakeSettings(const std::string& file) {
     add(T_AA_HANDHELD, "renut_aa_handheld", false, aa(), 1, Tr(H_AA_HANDHELD));
     add(T_AA_DOCKED, "renut_aa_docked", false, aa(), 1, Tr(H_AA_DOCKED));
     add(T_UPSCALE, "banjo_renut_upscale_filter", false,
-        {C("Nearest", "3", "3"), C("Bilinear", "0", "0"), C("FSR Full", "2", "2"), C("FSR Lite", "5", "5")}, 1,
+        {C("Nearest", "3", "3"), C("Bilinear", "0", "0"), C("FSR Full", "2", "2"), C("FSR Lite", "5", "5"),
+         C("MAKO", "6", "6")}, 4,  // tekken6-nx (2026-12-18): MAKO Scaler; the default here since 2026-12-25
         Tr(H_UPSCALE));
+    // The user (2026-12-18, "add an option to change mako sharpness in the config"; "it doesn't need to be conditional"):
+    // renut_mako_sharpness, 0.0 to 1.0 in tenths (MAKO's 0.8 by default), live; in the file only when changed.
+    {
+      std::vector<Choice> sharp;
+      for (int t = 0; t <= 10; ++t) {
+        const std::string v = t == 10 ? "1.0" : "0." + std::to_string(t);
+        sharp.push_back(C(v, v, v));
+      }
+      add(T_MAKO_SHARP, "renut_mako_sharpness", false, std::move(sharp), 8, Tr(H_MAKO_SHARP), false);
+    }
   } else {
     add(T_SMAA, "banjo_renut_smaa", false, on_off(), 0, Tr(H_SMAA));
   }
@@ -595,6 +750,33 @@ std::vector<Setting> MakeSettings(const std::string& file) {
         {C("30 x2", "1", "1"), C("25 x2", "2", "2"), C("20 x2", "3", "3"), C(Tr(C_OFF), "0", "0")}, 3, Tr(H_LSFG));
     add(T_LSFGQ, "renut_lsfg_performance", false,
         {C(Tr(C_LSFG_PERF), "true", "true"), C(Tr(C_LSFG_QUAL), "false", "false")}, 0, Tr(H_LSFGQ));
+    // The user (2026-12-17): the flow scale, and the generated frame's size for each console mode on its own
+    // (kLsfgRowsText). The defaults are the keys' (quarter; the size renut_lsfg_max_height gives, 1280x720), and a
+    // row at its default writes no line, so a file that never had these keys keeps none until a player picks
+    // another value. All three are taken when the menu closes (frame generation pauses while it is open, and makes
+    // its generator anew for what it finds). Rows only where the build has the keys.
+    const int lang = g_lang >= 0 && g_lang < kMenuLanguages ? g_lang : 0;
+    const LsfgRowsText& lt = kLsfgRowsText[lang];
+    const ModeText& mode = kModeText[lang];
+    const auto row = [&](std::string label, const char* key, std::vector<Choice> choices, int def, const char* help) {
+      if (!rex::cvar::GetFlagInfo(key))
+        return;
+      Setting x;
+      x.label = std::move(label);
+      x.key = key;
+      x.choices = std::move(choices);
+      x.default_choice = def;
+      x.help = help;
+      x.always_in_file = false;
+      s.push_back(std::move(x));
+    };
+    row(lt.flow, "renut_lsfg_flow", {C(lt.full, "1", "1"), C(lt.half, "2", "2"), C(lt.quarter, "4", "4")}, 2, lt.flow_help);
+    row(std::string(lt.size) + " (" + mode.handheld + ")", "renut_lsfg_height_handheld",
+        {C("640x360", "360", "360"), C("960x540", "540", "540"), C("1280x720", "720", "720")}, 2, lt.size_help);
+    row(std::string(lt.size) + " (" + mode.docked + ")", "renut_lsfg_height_docked",
+        {C("640x360", "360", "360"), C("960x540", "540", "540"), C("1280x720", "720", "720"),
+         C("1920x1080", "1080", "1080")},
+        2, lt.size_help);
   }
   // katamari-nx (2026-11-24, the user: "Make sure 4xmsaa is on by default"): Katamari's default is 4x (its toml and
   // built-in settings), so the menu's reset gives 4x there; the base's default stays off (port 118).
@@ -659,6 +841,24 @@ std::vector<Setting> MakeSettings(const std::string& file) {
     s.push_back(std::move(x));
   }
 #endif
+  // tekken6-nx (2026-12-22, from nfsmw-nx 2.0.0): the performance panels (tekken6_perf_panel.cpp), live.
+  {
+    const int lang = g_lang >= 0 && g_lang < kMenuLanguages ? g_lang : 0;
+    const auto row = [&](const RowText& text, const char* key) {
+      if (!rex::cvar::GetFlagInfo(key))
+        return;
+      Setting x;
+      x.label = text.label;
+      x.key = key;
+      x.help = text.help;
+      x.choices = {C(Tr(C_OFF), "false", "false"), C(Tr(C_ON), "true", "true")};
+      x.default_choice = 0;
+      x.always_in_file = false;
+      s.push_back(std::move(x));
+    };
+    row(kPerfPanelsText[lang], "tekken_profiler_panels");
+    row(kPerfWindowsText[lang], "tekken_profiler_windows");
+  }
   // blur-nx (2026-11-18, the user's requests): the menu's colour and font, both at once.
   add(T_MENUCOLOR, "menu_color", false,
       {Q(Tr(C_GREEN), "Green"), Q(Tr(C_YELLOW), "Yellow"), Q(Tr(C_RED), "Red"), Q(Tr(C_BLUE), "Blue"),
@@ -712,6 +912,13 @@ const XboxButton kXboxButtons[] = {
     {nullptr, C_DPAD_RIGHT, "right", "RIGHT", "RIGHT"},
 };
 constexpr const char* kResetKey = "#reset";
+constexpr const char* kUpdateKey = "#update";  // tekken6-nx (2026-12-22): opens the updater's card
+// tekken6-nx (2026-12-22, from nfsmw-nx 2.0.1): the save backups' rows (tekken6_save_backup.h), at the end of Settings.
+constexpr const char* kSaveCreateKey = "#save_create";
+constexpr const char* kSavePickKey = "#save_pick";  // Left / Right choose a backup
+constexpr const char* kSaveRestoreKey = "#save_restore";
+constexpr const char* kSaveDeleteKey = "#save_delete";
+inline bool IsSaveKey(const std::string& key) { return key.rfind("#save_", 0) == 0; }
 // tekken6-nx (2026-12-12): a row with no key of its own, pressed to act (the reset, kControllersKey).
 inline bool IsActionKey(const std::string& key) { return !key.empty() && key[0] == '#'; }
 
@@ -755,6 +962,24 @@ std::string CurrentRaw(const Setting& s) {
     const int fps = BlurFrameCapNow();
     return fps <= 0 ? "Off" : std::to_string(fps);
   }
+  // The LSFG rows (2026-12-17): the value in force. A size key at 0 (never picked) follows renut_lsfg_max_height;
+  // the flow scale's 3 runs as 4.
+  if (s.key == "renut_lsfg_height_handheld" || s.key == "renut_lsfg_height_docked") {
+    const int lines = std::atoi(rex::cvar::GetFlagByName(s.key).c_str());
+    if (lines < 360 || lines > 1080)
+      return rex::cvar::GetFlagByName("renut_lsfg_max_height");
+  }
+  if (s.key == "renut_lsfg_flow" && rex::cvar::GetFlagByName(s.key) == "3")
+    return "4";
+  // The user (2026-12-18): MAKO's sharpness as its row writes it (a tenth, one decimal): the key's own text may be 0.800000.
+  if (s.key == "renut_mako_sharpness") {
+    const std::string raw = rex::cvar::GetFlagByName(s.key);
+    const double v = std::strtod(raw.c_str(), nullptr);
+    const long tenths = std::lround(v * 10.0);
+    if (tenths >= 0 && tenths <= 10 && std::fabs(v * 10.0 - double(tenths)) < 1e-6)
+      return tenths == 10 ? "1.0" : "0." + std::to_string(tenths);
+    return raw;  // another value: shown as it is (the row's custom text)
+  }
   return rex::cvar::GetFlagByName(s.key);
 }
 
@@ -790,6 +1015,32 @@ std::vector<GameMenuDialog::Setting> GameMenuSettingsRows(int language_row, cons
 }
 std::string GameMenuCurrentRaw(const GameMenuDialog::Setting& s) { return CurrentRaw(s); }
 
+// ---- For the updater's window (tekken6-nx, 2026-12-22) --------------------------------------------------------------
+
+GameMenuStyle GameMenuLook(const ImGuiIO& io) {
+  SetTheme(REXCVAR_GET(menu_color), ImGui::GetTime());
+  ImFont* font = MenuFont(io);
+  GameMenuStyle s{};
+  s.font = font ? font : ImGui::GetFont();
+  s.font_size = font ? MenuFontSize(io) : ImGui::GetFontSize() * std::max(1.0f, io.DisplaySize.y / 720.0f) * 1.55f;
+  ImFont* small_text = InAtlas(io, io.DisplaySize.y > 900.0f ? g_font_large_text : g_font_small_text);
+  s.small_font = small_text ? small_text : s.font;
+  s.small_size = small_text ? g_size_text[io.DisplaySize.y > 900.0f ? 1 : 0] : s.font_size * 0.8f;
+  s.back = BackgroundBlack();
+  s.accent = kAccent;
+  s.accent_dark = kAccentDark;
+  s.text = kText;
+  s.dim = kTextDim;
+  return s;
+}
+
+bool GameMenuWriteKey(const std::filesystem::path& path, const std::string& key, const std::string& toml) {
+  FileEdit e;
+  e.key = key;
+  e.toml = toml;
+  return UpdateConfigFile(path, {e});
+}
+
 // ---- Fonts ----------------------------------------------------------------------------------------------------------
 
 void AddGameMenuFonts(ImFontAtlas* atlas) {
@@ -813,6 +1064,12 @@ void AddGameMenuFonts(ImFontAtlas* atlas) {
         builder.AddText(kMenuTextTable[lang][i]);
     for (const char* n : kMenuLanguageNames)
       builder.AddText(n);
+    builder.AddText(tekken6::update::FontText(lang).c_str());  // tekken6-nx (2026-12-22)
+    builder.AddText(tekken6::saves::FontText(lang).c_str());   // tekken6-nx (2026-12-22)
+    for (const RowText* t : {&kPerfPanelsText[lang], &kPerfWindowsText[lang]}) {  // tekken6-nx (2026-12-22)
+      builder.AddText(t->label);
+      builder.AddText(t->help);
+    }
     if (lang == 8)
       builder.AddRanges(atlas->GetGlyphRangesJapanese());
     if (lang == 10 || lang == 11)
@@ -927,12 +1184,35 @@ void GameMenuDialog::Open() {
   // data's language for that one (English when the game lacks it). The rows take it at their first open, and again
   // when it differs (the game's data may load after a first open).
   const int lang = UiLanguage();
+  // tekken6-nx (2026-12-22): the updater's row is not one of MakeSettings' (Relabel pairs rows by position).
+  std::erase_if(settings_, [](const Setting& s) { return s.key == kUpdateKey || IsSaveKey(s.key); });
   if (!loaded_ || lang != g_lang) {
     g_lang = lang;
     if (loaded_)
       Relabel();
   }
   LoadValues();
+  if (tekken6::update::CurrentPhase() != tekken6::update::Phase::kNone) {  // a newer version: the first row
+    Setting x;
+    x.label = tekken6::update::MenuLabel(g_lang);
+    x.key = kUpdateKey;
+    x.help = tekken6::update::MenuHelp(g_lang);
+    x.choices = {C(Tr(R_PRESS), "", "")};
+    settings_.insert(settings_.begin(), std::move(x));
+  }
+  // tekken6-nx (2026-12-22): the save backups' rows, last; their texts are UpdateSaveRows'.
+  for (const char* key : {kSaveCreateKey, kSavePickKey, kSaveRestoreKey, kSaveDeleteKey}) {
+    Setting x;
+    x.key = key;
+    x.choices = {C("", "", "")};
+    settings_.push_back(std::move(x));
+  }
+  saves_ = tekken6::saves::List();
+  save_pick_ = 0;
+  save_note_ = -1;
+  save_armed_ = false;
+  save_row_key_.clear();
+  UpdateSaveRows();
   rex::ui::SetGameInputBlocked(true);
   state_ = State::kOpening;
   g_renut_game_menu_open.store(true, std::memory_order_relaxed);
@@ -1004,7 +1284,99 @@ void GameMenuDialog::LoadValues() {
   loaded_ = true;
 }
 
+// tekken6-nx (2026-12-22): the save backups' rows' texts for the chosen backup, the pending restore, a confirmation
+// asked for and the last action's answer (the help of the row that did it).
+void GameMenuDialog::UpdateSaveRows() {
+  namespace saves = tekken6::saves;
+  const auto text = [](int id) { return std::string(saves::TextOf(g_lang, id)); };
+  const bool pending = !saves::PendingRestore().empty();
+  const bool any = !saves_.empty();
+  save_pick_ = any ? std::clamp(save_pick_, 0, int(saves_.size()) - 1) : 0;
+  for (Setting& s : settings_) {
+    if (!IsSaveKey(s.key))
+      continue;
+    std::string value = text(saves::T_PRESS);
+    if (s.key == kSaveCreateKey) {
+      s.label = text(saves::T_CREATE);
+      s.help = text(saves::H_CREATE);
+    } else if (s.key == kSavePickKey) {
+      s.label = text(saves::T_BACKUP);
+      s.help = text(saves::H_BACKUP);
+      value = text(saves::T_NONE);
+      if (any) {
+        const saves::Backup& b = saves_[size_t(save_pick_)];
+        value = saves::DateText(b.name, g_lang);
+        char detail[64];
+        std::snprintf(detail, sizeof(detail), " (%d/%d, %.1f MB). ", save_pick_ + 1, int(saves_.size()),
+                      double(b.bytes) / (1024.0 * 1024.0));
+        s.help += detail + text(saves::T_ACHIEVEMENTS) + " " + std::to_string(b.achievements);
+      }
+    } else if (s.key == kSaveRestoreKey) {
+      s.label = text(pending ? saves::T_CANCEL : saves::T_RESTORE);
+      s.help = text(pending ? saves::H_CANCEL : saves::H_RESTORE);
+      if (!pending && !any)
+        value = text(saves::T_NONE);
+    } else {
+      s.label = text(saves::T_DELETE);
+      s.help = text(saves::H_DELETE);
+      if (!any)
+        value = text(saves::T_NONE);
+    }
+    if (s.key == save_row_key_) {
+      if (save_armed_)
+        value = text(saves::T_SURE);
+      if (save_note_ >= 0)
+        s.help = text(save_note_);
+    }
+    s.choices[0].label = value;
+  }
+}
+
+// tekken6-nx (2026-12-22): Restore and Delete act on the second press. A backup takes a second or two of the UI thread.
+void GameMenuDialog::PressSaveRow(const std::string& key, int step) {
+  namespace saves = tekken6::saves;
+  const bool armed = save_armed_ && save_row_key_ == key;
+  save_armed_ = false;
+  save_note_ = -1;
+  save_row_key_ = key;
+  if (key == kSavePickKey) {
+    if (!saves_.empty()) {
+      const int n = int(saves_.size());
+      save_pick_ = (save_pick_ + step % n + n) % n;
+    }
+  } else if (key == kSaveCreateKey) {
+    save_note_ = saves::Create(runtime_ ? runtime_() : nullptr);
+    saves_ = saves::List();
+    save_pick_ = 0;
+  } else if (key == kSaveRestoreKey && !saves::PendingRestore().empty()) {
+    save_note_ = saves::CancelRestore();
+  } else if (!saves_.empty()) {
+    const std::string name = saves_[size_t(save_pick_)].name;
+    if (!armed) {
+      save_armed_ = true;
+    } else if (key == kSaveRestoreKey) {
+      save_note_ = saves::RequestRestore(name);
+    } else {
+      save_note_ = saves::Delete(name);
+      saves_ = saves::List();
+    }
+  }
+  UpdateSaveRows();
+}
+
 void GameMenuDialog::Change(Setting& s, int step) {
+  if (IsSaveKey(s.key)) {  // tekken6-nx (2026-12-22)
+    if (state_ == State::kOpen)
+      PressSaveRow(std::string(s.key), step);
+    return;
+  }
+  if (s.key == kUpdateKey) {  // tekken6-nx (2026-12-22): close, then the card (it waits for the buttons' release)
+    if (state_ == State::kOpen) {
+      tekken6::update::RequestCard();
+      BeginClose();
+    }
+    return;
+  }
   if (s.key == kControllersKey) {  // tekken6-nx (2026-12-12): close, then the system's controller applet
 #if REX_PLATFORM_SWITCH
     if (state_ == State::kOpen) {
@@ -1175,9 +1547,13 @@ void GameMenuDialog::OnDraw(ImGuiIO& io) {
         Setting& s = tab_ == kSettings ? settings_[size_t(row)] : controls_[tab_ - kP1][size_t(row)];
         // Confirm by the layout, as ImGui's own (ApplyEntry): the bottom button with the Xbox layout, else A.
         const ImGuiKey confirm = io.ConfigNavSwapGamepadButtons ? ImGuiKey_GamepadFaceRight : ImGuiKey_GamepadFaceDown;
-        if (Pressed(ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadLStickLeft, ImGuiKey_LeftArrow))
+        // tekken6-nx (2026-12-22): the save backups' actions take the confirm button only (a held Left / Right would
+        // repeat them).
+        const bool confirm_only = IsSaveKey(s.key) && s.key != kSavePickKey;
+        if (!confirm_only && Pressed(ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadLStickLeft, ImGuiKey_LeftArrow))
           Change(s, -1);
-        if (Pressed(ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadLStickRight, ImGuiKey_RightArrow) ||
+        if ((!confirm_only &&
+             Pressed(ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadLStickRight, ImGuiKey_RightArrow)) ||
             Pressed(confirm, ImGuiKey_Enter, ImGuiKey_None, false))
           Change(s, +1);
       }
@@ -1185,6 +1561,14 @@ void GameMenuDialog::OnDraw(ImGuiIO& io) {
   }
   if (tab_ != before_tab)
     scroll_to_row_ = true;
+  // tekken6-nx (2026-12-22): leaving a save backups' row drops its confirmation and answer.
+  if (!save_row_key_.empty() && (tab_ != kSettings || row_[kSettings] >= int(settings_.size()) ||
+                                 settings_[size_t(row_[kSettings])].key != save_row_key_)) {
+    save_row_key_.clear();
+    save_armed_ = false;
+    save_note_ = -1;
+    UpdateSaveRows();
+  }
 
   // ---- The window ----
   // Sized to its contents (the user: "get rid of some white space at the bottom"): the tabs, the list in whole rows, the
@@ -1339,7 +1723,7 @@ void GameMenuDialog::DrawSettingsRows(std::vector<Setting>& rows, bool controls,
     ImGui::InvisibleButton("##row", ImVec2(width, row_height_));
     if (ImGui::IsItemClicked() && state_ == State::kOpen) {
       const float mx = ImGui::GetIO().MousePos.x - p.x;
-      if (!IsActionKey(s.key) && mx >= value_x && mx < value_x + arrow_w)
+      if ((!IsActionKey(s.key) || s.key == kSavePickKey) && mx >= value_x && mx < value_x + arrow_w)
         Change(s, -1);
       else if (mx >= value_x + value_w - arrow_w || (sel && mx >= value_x) || IsActionKey(s.key))
         Change(s, +1);
@@ -1386,7 +1770,7 @@ void GameMenuDialog::DrawSettingsRows(std::vector<Setting>& rows, bool controls,
     const ImVec2 vs = ImGui::CalcTextSize(value.c_str());
     const float vx = p.x + value_x + (value_w - vs.x) * 0.5f;
     dl->AddText(ImVec2(vx, ty), U32(warn ? kWarn : pending ? kPending : (sel ? kAccent : kText)), value.c_str());
-    if (sel && !IsActionKey(s.key)) {
+    if (sel && (!IsActionKey(s.key) || s.key == kSavePickKey)) {
       const float cy = p.y + row_height_ * 0.5f, h = font * 0.32f;
       const float lx = p.x + value_x + arrow_w * 0.35f, rx = p.x + value_x + value_w - arrow_w * 0.35f;
       dl->AddTriangleFilled(ImVec2(lx, cy), ImVec2(lx + h * 1.3f, cy - h), ImVec2(lx + h * 1.3f, cy + h), U32(kAccent));

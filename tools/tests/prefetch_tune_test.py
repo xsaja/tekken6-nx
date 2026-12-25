@@ -113,7 +113,7 @@ def trace(path, seed):
 with tempfile.TemporaryDirectory(prefix='a b') as d:
     env = dict(os.environ, PATH=os.path.dirname(CLANG) + ';' + os.environ['PATH'])
     exe = os.path.join(d, 'miss_replay.exe')
-    r = subprocess.run([CLANG, '-std=c++23', '-O2', '-static', '-I' + os.path.join(ROOT, 'app', 'src'), os.path.join(ROOT, 'tools', 'miss_replay.cpp'), '-o', exe],
+    r = subprocess.run([CLANG, '-std=c++23', '-O2', '-static', '-I' + os.path.join(ROOT, 'app', 'src'), '-I' + os.path.join(ROOT, 'sdk', 'include'), os.path.join(ROOT, 'tools', 'miss_replay.cpp'), '-o', exe],
                        capture_output=True, text=True, env=env)
     if r.returncode:
         print(r.stderr[:3000])

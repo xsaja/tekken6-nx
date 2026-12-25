@@ -41,7 +41,8 @@ milliseconds a frame at 30 fps, each race):
 | Port 755's code, no rules | 12.56, 12.73, 12.33 (-4.8 %) | 11.95, 11.92, 11.69 (-4.8 %) | 52.3, 52.6, 51.2 (-2 %) |
 | With 100 rules of its own | 12.46, 12.15 (-1.9 % more) | 11.26, 11.06 (-5.8 % more) | 51.3, 50.9 (-2 % more) |
 
-**The third game, Project Gotham Racing 3** (pgr3-nx's own report, 2026-12-14; the model only, not measured on the console yet): its main thread
+**The third game, Project Gotham Racing 3** (pgr3-nx's own report, 2026-12-14; the model only. On the console on 2026-12-15 the trail made its main
+thread 2.4 % slower and is out of its list: "The judge" below): its main thread
 waits for memory 56 % of its time without rules, and 108 rules take 35 % off it on a track the search never saw (the render thread 9 %). A kind of
 rule tried there and dropped: 16-bit numbers that pick a pointer from a table (an expression graph's inputs). It worked as built and cost more
 than the plain "ahead" rules.
@@ -57,6 +58,7 @@ well under 1 %: it is the sum that counts.
 | `lines`, `ahead`, `list`, `array`, `via` | **Proven** on the console (the table above) |
 | `rel` and the search's `--earlier` (port 763) | **Proven** on PGR4: its 100 rules above are made with both. In the model they took its gain from 3.3 to 5.4 %. Katamari has nothing for `rel`, and `--earlier` would give it about one per cent more in the model: what they bring depends on the game |
 | `path2`, `path3` | In the 48 rules above; too few to show by themselves |
+| `trail` (port 779) | **Proven** on the console in one game: Katamari's main thread -4.9 % on top of its 48 rules (below). **A loss in PGR3**: its main thread +2.4 % (port 793, the judge, stops it where it does not pay) |
 | `log`, `logat` (the learned ones) | **No gain on the console.** The model promised -2.7 % on the main thread and -4.4 % on the draw thread; two runs of each build gave -0.6 and -0.8 %, inside the noise. Nothing got worse either. The search tries them only with `--logs`; no game's rules have them. Worth a try only for a game whose busiest waits lie behind pointers without any fixed distance, and then with two console runs of each build |
 
 ## How it works
@@ -99,6 +101,147 @@ no fixed distance reaches were predicted right 80 to 100 % of the time, up to ei
 **Why a log and not a table.** A table by the pointer ("after A comes B") says the same, but each of its words is used
 once a frame, and by then the game has pushed it out of the cache: the larger the table, the more it knew and the slower it
 was. A log is read in order, sixteen visits to a cache line.
+
+### The trail: last frame's order, asked for by another core (port 779)
+
+The log above knew what came next 80 to 100 % of the time and won nothing, because the game's own thread paid for everything: 22
+instructions a visit, and the log's own lines missing the cache. The trail keeps the idea and moves the work:
+
+1. The game's thread writes one word at each visit of a chosen load: which line it is at. Eight instructions, and nothing waits for them.
+2. A **helper thread** at the lowest priority, on whatever core has time to spare, looks at those words every 100 microseconds. It keeps
+   the place in the last round that matches, and asks for what came next there, up to 1,500 visits ahead, into the L2 cache that all four cores share.
+3. The game's thread finds its data about 20 cycles away where the memory is 160 to 200.
+
+| Rule | Asks for |
+| --- | --- |
+| `ADDR trail` | What came after this line the last time round |
+| `ADDR fan OFFSET ...` | These places of the objects that came after this one (below) |
+
+It needs no pattern, no distance and no list: whatever the game walks, in whatever way, it only has to do it again in about the same order. Any
+plain load, a float's or a vector's can write it.
+
+**On the console** (Beautiful Katamari, handheld at the normal clocks, the attract loop's three demos, 2026-12-14; one build, the helper on and off):
+
+| CPU seconds | Helper off | Helper on | |
+| --- | --- | --- | --- |
+| Main thread | 94.64 | 90.05 | **-4.9 %** |
+| Draw thread | 83.51 | 84.39 | its trail went to another thread (below) |
+| The helper itself | - | about 24 | 11 % of a core over the whole run |
+
+That is the first build. Since then: a third fewer requests, the searched list of loads (327), the busiest threads over some seconds looked at again every
+second, so that the draw thread has its trail. **Measured again on 2026-12-15** (two runs each, the same clocks and demos; the base as it was on GitHub,
+port 773, against the one with ports 774 to 786):
+
+| CPU seconds | Port 773 | Ports 774-786 | | The helper's share of a core |
+| --- | --- | --- | --- | --- |
+| Main thread | 98.09, 97.16 | 88.51, 88.65 | **-9.3 %** | 18.2 % (three threads, a look every 50 us) |
+| Draw thread | 86.14, 83.33 | 82.19, 82.81 | -2.6 % (the runs of one build are 3 % apart) | 16.1 % (two threads, every 100 us) |
+| All threads | 271.9, 270.0 | 292.9, 290.1 | +7.6 %: the helper | |
+
+And with the helper's cheaper loop (ports 790 and 791), the same day: main thread 89.75 and 90.92, port 773 once more 97.95; the helper 14.3 and **13.2 %** of a core. So:
+**the main thread 7 to 9 % faster**, the draw thread the same within the spread, and a seventh of a core for it.
+
+The second run of the new build had the cheaper helper, which cost the main thread nothing: the base's settings since port 790. The helper's own loop is shorter there
+too: 40 % of its time was one load, the table of what it had asked for a moment ago. That is fetched early now, and holds sixteen bits a line.
+
+The GPU pays for the lines more, as it shares the memory: 19.2 ms a frame in the demos with the helper, 19.0 without, 18.8 and 19.2 in two other runs of
+that evening, so nothing that shows. And its time is what limits those demos in handheld (48 fps with and without): the trail gives frames to a
+game that waits for its game threads, headroom and battery to one that waits for its GPU.
+
+- **Who gets a trail** is found at run time: the busiest game threads, two at a time unless `memory_trail_threads` says otherwise. No game names its threads.
+- **No free core, no gain, and no loss either:** nothing in the game waits for the helper.
+- **The helper never spins.** In the model a helper that learns of everything 60 microseconds late loses 1 % of the thread's time, as long as it asks 1,024 visits ahead.
+- **Which loads write it** is all that a game's rules have to say. `tools/trail_tune.py` takes them from a recording: the loads whose visits wait for
+  the memory often enough. Half a minute for a good answer, ten minutes for the best.
+
+In the model (Beautiful Katamari, normal clocks, a recording the search did not see; against no rules at all):
+
+| | Main thread | Draw thread | Lines from the memory |
+| --- | --- | --- | --- |
+| The 48 rules found by an hour's search | -25.5 % | -17.7 % | +22 % |
+| The trail alone, no other rule (165 loads) | -20.3 % | -22.5 % | +22 % |
+| Both, the quick list of loads (269; the console's runs above) | -31.3 % | -22.9 % | +37 % |
+| Both, the recorder's live list (295, no recording) | -32.8 % | -25.3 % | +43 % |
+| Both, the searched list (327: what the base has for Katamari) | -32.2 % | -28.0 % | +39 % |
+
+#### The judge: the helper times its own asks (port 793)
+
+PGR3's console (pgr3-nx, 2026-12-15, a parked eight-car grid at normal clocks, two runs each, alternating): the trail learnt its main thread's
+order 100 % and the main thread still took 21.73 / 21.65 ms of CPU a frame with it against 21.17 / 21.21 without (+2.4 %), the render thread
+0.4 ms more, and the helper 17 % of a core. Without the trail's loads in the code at all, 20.91 / 20.93. PGR3's main thread visits 1,079 K
+loads a second and the helper asked for 291 K lines a second for it (Katamari's: 94 K and 9 K): what it asks for is most likely in the L2
+already, or pushes out what is. Nothing in the model sees that.
+
+So the helper finds out on the console, for each thread it follows. Half a minute after the start and every five minutes after, it runs a
+look: twelve pairs of half-second phases, one with the asks and one without in each pair (the order turns every pair, so a drift counts on both
+sides). It follows the same way in both, so the two differ by the PRFMs alone; the threads it follows stay the same until the look ends. Each
+pair gives the thread's CPU time a visit with the asks over the same without; a thread whose median is not at least 0.5 % lower writes no trail
+until the next look, and the helper leaves it alone. The log says it: "[trail] judged Main XThread (F8000020): its CPU a visit -1.1 % with
+the asks (the median of 12 pairs; wanted: -0.5 % or less): they go on".
+
+Beautiful Katamari on the console (three demos, normal clocks, CPU seconds; port 791 against 793): main thread 90.92 / 89.44, draw thread
+84.01 / 83.94, all threads 289.7 / 278.5 (-3.9 %), the helper 8.5 % of a core (port 792's figure; 791's 13.2 % was read the old way). Its looks:
+the main thread -1.1 % (and -2.0 % in a build with a 1 % bar), so it keeps its trail; two smaller threads +0.1 to +2.0 %, so theirs stop. A look with too few pairs (a thread that waits, or one the helper
+stopped following) says so and changes nothing.
+
+It is a hint for the list, not its timing: a game whose threads are all judged off still pays for the trail's loads (0.27 ms of PGR3's 21 a
+frame): take its loads out. Keys: `memory_trail_judge` (on), `memory_trail_judge_ms` (500), `memory_trail_judge_pairs` (12),
+`memory_trail_judge_every_s` (300), `memory_trail_judge_gain` (5, in tenths of a per cent).
+
+#### Fans: the object goes into the trail, the helper fetches its lines (port 787). Slower on the console: not used
+
+A trail entry says one line. A **fan** says an object, and the helper asks for all the places the game reads in it, so that the game's own thread need not:
+
+| Rule | Asks for |
+| --- | --- |
+| `ADDR fan 0 304 1500 1632` | These places in each object that came after this one the last time round; ADDR is the load that gets the object's address |
+
+It looked right: 6.9 % of the main thread's samples were at its prefetches (`tools/prefetch_price.py`), and the model, given that price, had Katamari's 14 rules, 15 fans
+and 206 trail loads ahead of its 48 rules and 327 trail loads by 2.6 %. **The console (2026-12-15, normal clocks):**
+
+| CPU seconds | Rules and trail (two runs) | With fans | |
+| --- | --- | --- | --- |
+| Main thread | 88.51, 88.65 | 98.93 | **+11.7 %: all the trail had won, and more** |
+| Draw thread | 82.19, 82.81 | 80.18 | -2.8 % |
+| The helper, share of a core | 18.2 %, 16.1 % | 27.1 % | it asked for two and a half times the lines |
+
+A prefetch of the thread itself brings the line into its L1; the helper's only into the shared L2, where each use still costs the trip, and 2 million lines a second
+push each other out of it. With the price the model had before (ten and eight lines on their way, and again since port 790) it puts these two lists in the right order, but
+only 1 % apart. **What to keep of it: the model sorts ideas, only the console decides.** The rule kind stays (`tools/prefetch_ahead.py`,
+`trail_tune.py --fans`, `memory_trail_lines`) for whoever wants to try it in another game; nothing uses it.
+
+`sdk/include/rex/trail.h` has the follower, which the model runs too; `sdk/src/core/trail.cpp` the thread; the log's `[trail]` lines say every 30 seconds how many
+visits came as the last time.
+
+### The run-ahead helper: a loop tells another core where it is (T14, port 908; on)
+
+A `run` rule (`<address> run <step> <count> <skip> <mode> <offset> ...` in `app/src/cpu/hot/prefetch_ahead.txt`) sits at a load
+inside a loop that walks an array: the load's address and the rule's number go into a 2 KB ring of the thread's own (`REX_PF_RUN`, the
+trail write's four instructions), and a helper thread on core 3 (`sdk/src/core/runahead.cpp`, `rex/runahead.h`) reads the ring and asks
+for the entries `skip` to `skip + count` further on; in mode 1 it reads each entry as a guest pointer (the fault-safe peek) and asks for
+the lines at the rule's offsets behind it, into the shared L2. Beautiful Katamari has 39 such rules. CMake `RENUT_RUNAHEAD` (ON) and
+`memory_runahead` (true): on at the user's word (2026-12-18); a game without `run` rules has no helper.
+
+How it was made cheap (the console's profile of the first form: 22.4 % of core 3, 89,000 wakes a second, most of its loads on its own
+slot table):
+
+| Change | Key | Console |
+| --- | --- | --- |
+| A look every 50 microseconds, busy or not | `memory_runahead_period_us` (50) | 22.4 % -> 4.6 % of core 3 |
+| A post asks only the entries the last one did not | `memory_runahead_incremental` (true) | lines asked 62.6 M -> 24.6 M a run |
+| 12 entries further ahead, for the period's delay | `memory_runahead_skip_add` (12) | the A/B's gain back: -1.9 % at +8, -3.4 % at +12 |
+| The rules whose entries are not pointers out: 25 of 64 read pointers in under 10 % of their peeks (55 % of the peeks, 0.4 % of the lines) | `memory_runahead_auto_drop` (10, after `memory_runahead_auto_after` peeks); the rules file has the 39 | post sites in the hot copies 896 -> 128 |
+| The ring read by its words (a post is never 0; the helper clears what it reads), not by the writer's place | | |
+
+Measured (in-run A/B 660, 4 s halves, 47 lines a run): the helper's asks alone, main thread about -2.4 % (-3.4 %, -1.1 %, -2.8 %); the
+whole of T14, posts and asks against nothing (a build with `RENUT_RUNAHEAD_AB_POSTS`), -2.6 %; the helper 3.4 % of core 3. Two builds run
+apart (the plain build against one with the posts, eight runs) came out +0.45 %: the posts change the code's layout everywhere, which
+moves a plain build by a per cent or two either way; the A/B inside one build is the measure, PGO and LTO the cure for the layout.
+
+Lost: a post once a 64-byte line instead of once an entry (the asks' gain fell to -0.55 %); the post as plain C++ so that the ring's place
+stays in a register (GCC kept it in memory in these loops: 84 of 155 posts did the load and store anyway); following entries that point
+below 0xA0000000 (most are small numbers, not pointers: -0.8 % against -1.9 %); a 20-microsecond period (-0.9 % and -1.5 %, twice the
+helper's CPU).
 
 ### Why it is safe
 
@@ -159,7 +302,7 @@ that run's `logs/miss_trace_sites.txt` and `logs/miss_silent.txt` too.
 **5. Build the model** (devkitPro's clang64; its `bin` has to be in the PATH):
 
 ```
-clang++ -std=c++23 -O3 -static -Iapp/src tools/miss_replay.cpp -o miss_replay.exe
+clang++ -std=c++23 -O3 -static -Iapp/src -Isdk/include tools/miss_replay.cpp -o miss_replay.exe
 ```
 
 **6. The stores that change nothing** (a small extra from the same run):
@@ -176,11 +319,27 @@ python tools/prefetch_tune.py logs/miss_trace_1.bin logs/miss_trace_2.bin logs/m
 
 A quarter of an hour to an hour on 16 threads. It prints each rule as it takes it, and keeps the rules so far in the --out file's name
 with `.part` behind it: give that to `--start` if the search was stopped. At the end it prints what the rules are worth on the test
-recording, thread by thread.
+recording, thread by thread. (Each recording's last 40 % runs once before it is counted, `--warm`: a recording has some four frames, and a trail knows
+nothing in its first.)
 
 A quicker first answer: `--top 40 --rounds 1 --least 0.001`. `--start FILE` goes on from earlier rules. `--logs` tries the learned rules too.
 
-**8. Build with them:** `tools/post_codegen.py`, then the Switch build. `python tools/prefetch_ahead.py --gen app/generated --retune` changes
+**8. The trail,** on top of those rules or instead of them (`--rounds 0`: half a minute and nearly as good):
+
+```
+python tools/trail_tune.py logs/miss_trace_1.bin logs/miss_trace_2.bin logs/miss_trace_3.bin --sites logs/miss_trace_sites.txt --gen GEN --raw RAW --replay miss_replay.exe --rules app/src/cpu/hot/prefetch_ahead.txt --silent app/src/cpu/hot/silent_stores.txt --out app/src/cpu/hot/prefetch_ahead.txt
+```
+
+Then time it: one build, `memory_trail` on and off, `tools/console_scenes.py`. `--start FILE` (with `--fans`) goes on from a rules file as it stands.
+
+**A game in a hurry** needs no recording at all: build the recorder (step 3), play to a busy place, wait a minute, and take the loads from the list it
+writes while it runs. In the model that is within 2 % of the long way, and the trail alone is worth as much as the search of step 7:
+
+```
+python tools/trail_tune.py --census logs/miss_census.txt --gen GEN --raw RAW --out app/src/cpu/hot/prefetch_ahead.txt
+```
+
+**9. Build with them:** `tools/post_codegen.py`, then the Switch build. `python tools/prefetch_ahead.py --gen app/generated --retune` changes
 the numbers of rules that are in the code already, without the whole of it.
 
 Delete the recordings afterwards. The rules stay good when the code is generated again or the base is synced: they go by guest address.
@@ -245,6 +404,11 @@ out what does not show. A kind that works goes to the base with its test, like a
    Run each build twice and keep the rules only if the limiting thread's time falls by more than the two runs differ.
 3. `logs/rex/rex_profile.log`, "look-aheads' reads": guesses that fault. More than a few a second is a bad rule; the report names the load.
 4. `tools/console_waits.py` (a build with `-DBANJO_SWITCH_GAME_LINES=ON`) says which guest instructions still wait.
+5. **What the prefetches themselves cost:** `python tools/prefetch_price.py logs/rex/rex_profile.log --elf ELF` on a profile with the stack sampler
+   on (`switch_profile_stacks_thread = "Main"` takes that thread's alone). A core has five or six buffers for lines on their way in, and a prefetch
+   that finds none free waits for one. Katamari's main thread (2026-12-15, 145,000 samples at normal clocks): 6.9 % at prefetches, 3.7 % more
+   at loads made only to find the next one; three loops have most of it. A place to look at, not a gain to have: the list that took these
+   prefetches away was 11.7 % slower ("Fans", above).
 
 The model is fitted to the clocks above. A trip to the memory is a time, not a number of cycles, so at other clocks give the search
 the cycles it takes there, `--model "--memory N"`. At the console's **normal clocks** (CPU 1020, memory 1600 MHz, handheld) that is about **200**
@@ -262,7 +426,8 @@ gains: take its last few per cent as a maybe.
 | --- | --- |
 | A rule with a fixed distance | Two to about seven instructions, and one for each further line |
 | `log`, `logat` | About 22 instructions a visit with three lines; every eighth visit a short call more |
-| Memory | Nothing for fixed rules; 4.5 bytes a remembered visit for a log (2^11: 9 KB) |
+| `trail` | Eight instructions a visit that nothing waits for; a helper thread's time on another core |
+| Memory | Nothing for fixed rules; 4.5 bytes a remembered visit for a log (2^11: 9 KB); 512 KB a thread with a trail |
 | Memory traffic | Katamari: a fifth more lines from the memory, by the model |
 
 The search charges all of that, so a rule it keeps has paid for itself in the model. At Katamari's hardest place a log
@@ -276,9 +441,16 @@ saves 0.8 % of the main thread's time there and costs 0.2 %; on the console the 
 | Prefetches for stores | The store buffer hides a missed store; the prefetch waits instead. Loads only |
 | A guess followed without a check | Build B7 read through a garbage pointer and ended two minutes in. Hence the range test and the exception handler's table |
 | Guesses into pages not mapped in that view | 1,000 to 4,400 faults a second ate some of the draw thread's gain. The handler maps such a page once |
+| A guess behind an array's end (`827382EC via 4 36 8`, port 791) | Up to 1,000 steps into the exception handler a second, for 0.02 % in the model. And Ryujinx has no such handler: it ended the game. The profile's line "look-aheads' reads ... could not be made" names such a rule's function: take it out |
 | A learned table by the pointer (32 KB) | Missed the cache as often as the objects did |
 | A learned list, edited when the order changed | A draw list that reorders: 12 % of a core spent moving the list |
 | The remembered order alone, at lists that had a fixed distance | Saved less than its upkeep |
+| The other half of a 360 cache line (128 bytes there, 64 here) with every miss, for nothing (the model, 2026-12-14) | At most 2.7 % of Katamari's main thread on top of its rules, 10 % without any: the rules' own `lines` have it. Not built |
+| The trail's next lines from the L2 into the L1 by the game's thread itself (the helper says how far back the last round's place is; the model) | Nothing: what it saves in 20-cycle trips it costs in instructions. The processor hides most of those trips |
+| A trail without any recording: the generator marks the likely loads (the first access through a pointer that was just loaded has 62 % of all waits), the helper tries 63 at a time while the game runs and keeps the useful ones (played on a recording) | Two thirds of the searched list's gain: main thread -14 % against -21 %, for a game without rules. But each of some 2,700 loads would ask at every visit whether it is one of them, fifteen times as many as write now. Not built: the recorder's live list (step 8, `--census`) gives nearly all of it for a quarter of an hour's work |
+| A trail whose helper empties the ring in front of the writer | Away for a millisecond, it wiped what it had yet to read and stood there for a whole round of the ring. It reads the writer's position now |
+| Fans: the helper asks for whole objects in place of the game's thread (port 787, above) | The main thread 11.7 % slower on the console, where the model said 2.6 % faster |
+| The trail in Project Gotham Racing 3 (339 loads; pgr3-nx, 2026-12-15) | Its order learnt 100 %, and the main thread +2.4 % CPU a frame, the render thread +0.4 ms, the helper 17 % of a core. Port 793's judge stops such a thread by itself |
 | The log, at the loads no fixed distance reaches (20 rules) | 80 to 100 % predicted right, no measurable gain: those waits are many and small, and each log costs its 22 instructions |
 
 ## Files and switches
@@ -288,6 +460,9 @@ saves 0.8 % of the main thread's time there and costs 0.2 %; on the console the 
 | `app/src/cpu/hot/prefetch_ahead.txt` | The game's rules. None: nothing happens. `tools/ult_port_sync.py` never copies it into a port |
 | `app/src/cpu/hot/silent_stores.txt` | The game's stores that change nothing. The same |
 | `RENUT_PREFETCH_AHEAD` (CMake, on) | OFF compiles every rule out: the build to compare with |
+| `memory_trail` (toml, on) | The trail's helper thread. `memory_trail_threads` (2), `memory_trail_ahead` (1,500 visits), `memory_trail_look_us` (100), `memory_trail_cores` (all the game's) |
+| `memory_trail_judge` (toml, on) | The helper times its asks every five minutes and stops for a thread they do not make faster (port 793; "[trail] judged" in the log) |
+| `tools/trail_tune.py` | Which loads write the trail |
 | `RENUT_SILENT_STORES` (CMake, on) | OFF makes every store |
 | `RENUT_MISS_CENSUS` (CMake, off) | The recorder, PC only. `RENUT_MISS_CENSUS_PREFETCH` shows what the rules leave |
 | `tools/prefetch_ahead.py` | Puts the rules into the generated code (post_codegen runs it) |

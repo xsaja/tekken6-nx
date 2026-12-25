@@ -12,6 +12,7 @@
 // Disable warnings about unused parameters for kernel functions
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
+#include <rex/system/xam/signin_rule.h>  // port 808
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -41,7 +42,7 @@
 #include <rex/system/xtypes.h>
 
 REXCVAR_DEFINE_UINT32(user_language, 1, "Kernel", "User's language ID");
-// tekken6-nx (2026-11-27): every controller is signed in as the console's one profile. The guest user of a controller
+// Port 808 (tekken6-nx, 2026-11-27): every controller is signed in as the console's one profile. The guest user of a controller
 // is its player number, and only user 0 used to be signed in. Tekken 6 watches the sign-in state of the user whose
 // controller started the game: with the handheld as player 1 and a second controller (a Switch Lite with an external
 // pad, or a Switch with the Joy-Cons attached), pressing START on the second one made that user 2, never signed in,
@@ -49,8 +50,15 @@ REXCVAR_DEFINE_UINT32(user_language, 1, "Kernel", "User's language ID");
 // system would have asked for a sign-in there. Users 1-3 now answer as user 0's profile (same name and XUID, so the
 // save is the same one whichever controller is used). On, the base's guests (users 1-3 with their own XUID) are not
 // made: a guest's other XUID is the same loop.
-REXCVAR_DEFINE_BOOL(xam_all_users_signed_in, true, "Kernel",
-                    "Users 1-3 are signed in as user 0's profile (any controller can start the game)");
+REXCVAR_DEFINE_BOOL(xam_gamer_picture_transparent, false, "Kernel",
+                    "XamUserReadGamerTile with no picture to give (no own picture, no tile id) fills the tile with "
+                    "transparent black (tekken6-nx). false (the default): opaque white, as before. For a game that "
+                    "draws the tile beside the player's name (a white square otherwise)");
+REXCVAR_DEFINE_BOOL(xam_all_users_signed_in, false, "Kernel",
+                    "Users 1-3 are signed in as user 0's profile (any controller can start the game), and no guests "
+                    "are made (xam_guest_signin is not used). false (the default): only user 0 is signed in, and "
+                    "xam_guest_signin's guests as before. For a game that returns to its title screen when the "
+                    "controller that pressed START is not user 0 (Tekken 6)");
 // Port 159 (from fnxf_xiii): XamUserWriteProfileSettings keeps the INT32, INT64, DATETIME, DOUBLE, FLOAT and WSTRING
 // settings too (only BINARY and CONTENT were kept: a game's other saved options were lost, "Unimplemented data type").
 REXCVAR_DEFINE_BOOL(banjo_xam_profile_all_types, false, "Kernel",
@@ -197,11 +205,12 @@ std::atomic<uint32_t> g_guests{0};
 
 // tekken6-nx (xam_all_users_signed_in): the user indices that answer as user 0's profile: 0, or 0-3.
 bool IsSignedInUser(uint32_t user_index) {
-  return user_index == 0 || (user_index < 4 && REXCVAR_GET(xam_all_users_signed_in));
+  static const bool all = REXCVAR_GET(xam_all_users_signed_in);
+  return rex::system::xam::IsSignedInUserIndex(user_index, all);
 }
 
 bool IsGuest(uint32_t user_index) {
-  if (REXCVAR_GET(xam_all_users_signed_in)) return false;  // tekken6-nx: users 1-3 are user 0
+  if (!rex::system::xam::GuestsAllowed(REXCVAR_GET(xam_all_users_signed_in))) return false;  // port 808: users 1-3 are user 0
   return user_index >= 1 && user_index < 4 && ((g_guests.load(std::memory_order_relaxed) >> user_index) & 1);
 }
 
@@ -1099,9 +1108,9 @@ u32 XamReadTileToTexture_entry(u32 unknown, u32 title_id, u64 tile_id, u32 user_
   }
 
   size_t size = size_t(stride) * size_t(height);
-  // tekken6-nx (2026-11-03): no profile picture to read: a fully transparent tile, not a white one (Tekken 6 draws it
-  // beside the player's name in the menus and the fights: the white square).
-  std::memset(buffer_ptr, 0x00, size);
+  // Port 809 (tekken6-nx, 2026-11-03): no profile picture to read: a fully transparent tile, not a white one (Tekken 6
+  // draws it beside the player's name in the menus and the fights: the white square). xam_gamer_picture_transparent.
+  std::memset(buffer_ptr, REXCVAR_GET(xam_gamer_picture_transparent) ? 0x00 : 0xFF, size);
 
   // pokersmash-nx (2026-11-25, the user: the Switch user's icon in place of the white square): a gamer-picture tile
   // (types 2-5 and 9-12: the gamer tile, small, local, by image id, personal, by key; 0 achievement, 1 game icon, 6

@@ -7,7 +7,8 @@ on the Switch GPU's own API, deko3d, by [reNut](https://github.com/masterspike52
 optimisations of the other Switch ports in one place.
 
 > [!IMPORTANT]
-> This repository and its releases contain **no game data**. You need your own copy of the Xbox 360 disc:
+> This repository and its releases contain **none of the game's files**. The installer page brings the game's shaders
+> already compiled for the Switch; everything else comes from your disc. You need your own copy of the Xbox 360 disc:
 > *Tekken 6 (Europe) (En,Ja,Fr,De,Es,It,Ko,Ru) (Rev 1)*, whose `default.xex` has the SHA-256
 > `ee138a4fe8d32a0edc131451377f4377041a49626153fa992db24f5420a7f15c`.
 
@@ -16,7 +17,7 @@ optimisations of the other Switch ports in one place.
 1. Open the installer page: **https://xsaja.github.io/tekken6-nx-installer/** (Chrome or Edge on a computer).
 2. Choose your game: the **disc image** (`.iso`) or a **folder** you extracted it into, and press **Create
    tekken6-nx.zip**. Everything runs in your browser and the game files never leave your computer: the page checks your
-   copy, downloads the build and makes the game's shaders from your own files.
+   copy and downloads the build and its ready-made shader files.
 3. Extract the zip to the root of the SD card (it holds the `switch/tekken6-nx/` folder).
 
 ```text
@@ -24,23 +25,30 @@ optimisations of the other Switch ports in one place.
   tekken6-nx.nro
   LICENSES.txt
   tekken6.toml          (your settings; written at the first start when it is missing)
-  deko3d_glsl.bin       (the game's shaders, made from your copy)
+  deko3d_glsl.bin       (the game's shaders)
+  deko3d_shaders.bin    (the same, compiled for the Switch GPU)
+  pipeline_list.bin     (what the game prepares ahead)
+  profile.png           (optional: your picture beside your name)
   game_root/            (the files of your disc)
 ```
 
-The game adds `deko3d_shaders.bin` and `pipeline_list.bin` there as you play (the shaders compiled for the Switch GPU,
-and the list of what it drew, so later sessions prepare it ahead).
+The game adds to `deko3d_shaders.bin` and `pipeline_list.bin` as you play.
+
+**To update**, press **Update** on the same page: it needs no disc image and makes a small zip with everything a new
+version replaces. Extract it over the card and replace the files when asked; your saves and settings stay.
 
 > [!CAUTION]
-> **Launch it through a forwarder made with [Sphaira](https://github.com/ITotalJustice/sphaira), set to a 39-bit address
-> space, and always from the forwarder's icon on the HOME menu.**
+> **Launch it through a forwarder made with [Sphaira](https://github.com/NaGaa95/sphaira), set to a 39-bit address
+> space and 4 CPU cores, and always from the forwarder's icon on the HOME menu.**
+> - In the forwarder's options, change **Address Space** to **39-bit** and **CPU Cores** to **4 (Advanced)**: Sphaira's
+>   defaults are 36-bit and 3. It warns about the 4 cores; choose **Enable**.
 > - Launched from the forwarder's icon, the game gets **all four CPU cores**. It needs the fourth: on three it runs
 >   clearly slower.
 > - Launching the NRO from Sphaira's list instead runs it on three cores.
 
 > [!NOTE]
-> **The first time you play** after installing or updating, the game compiles its shaders for the Switch GPU as it meets
-> them, so it can stutter for a moment in new places. They are saved next to the NRO and later sessions run smoothly.
+> **The first time you reach some places** the game may compile a shader the release does not have yet, so it can stutter
+> for a moment there. It is saved next to the NRO and later sessions run smoothly.
 
 ## Controls
 
@@ -92,8 +100,7 @@ checked against the original functions, call by call: the measurements are in [d
 - **A Direct3D-level renderer on deko3d.** The game's Direct3D calls are replaced by reNut's renderer (as the
   Banjo-Kazooie: Nuts & Bolts and Beautiful Katamari ports adapted it), drawn with [plume](https://github.com/renderbag/plume)
   on [deko3d](https://github.com/devkitPro/deko3d). No GPU command stream is written or parsed and no EDRAM is modelled.
-- **Shaders made from your copy.** The release NRO holds no shader of the game. The installer page takes them from your
-  files and makes `deko3d_glsl.bin`: XenosRecomp translates each one to HLSL, DXC compiles it to SPIR-V, SPIRV-Cross
+- **Shaders translated ahead.** The game's shaders are translated once, for the release, into `deko3d_glsl.bin`: XenosRecomp translates each one to HLSL, DXC compiles it to SPIR-V, SPIRV-Cross
   turns that into GLSL, and the port's passes trim it. The console compiles each one with uam the first time it is used
   and keeps the result.
 - **Hand-written and machine-optimised functions.** The game's hottest functions (skinning, particles, audio, matrix
@@ -106,6 +113,7 @@ checked against the original functions, call by call: the measurements are in [d
 | --- | --- |
 | [docs/switch-port-log.md](docs/switch-port-log.md) | The Switch port in order: every finding, fix and optimisation, how it was checked and what the console measured |
 | [docs/tekken6-notes.md](docs/tekken6-notes.md) | Facts about the game: extraction, codegen, the renderer's device layout, shaders, known issues |
+| [docs/renut-faults.md](docs/renut-faults.md) | The renderer faults met in this port: what was seen, the cause and the fix |
 | [docs/release.md](docs/release.md) | How a release is made: the NRO, the shader files, the installer page |
 | [docs/reference/building.md](docs/reference/building.md) | How to build the PC test build and the Switch NRO |
 | [docs/reference/optimising-functions.md](docs/reference/optimising-functions.md) | How the game's functions are made faster: machine copies, hand-written natives from console profiles |
@@ -135,7 +143,7 @@ This port stands on the work of these people and projects:
 - **[plume](https://github.com/renderbag/plume)** (renderbag), **[deko3d](https://github.com/devkitPro/deko3d)** (fincs),
   **uam**, **[libnx](https://github.com/switchbrew/libnx)** and **[devkitPro](https://devkitpro.org)**.
 - **SwitchWakerHD**: the uam patches.
-- **[Sphaira](https://github.com/ITotalJustice/sphaira)** (ITotalJustice): the forwarders that give the port its four cores.
+- **[Sphaira](https://github.com/NaGaa95/sphaira)** (ITotalJustice): the forwarders that give the port its four cores.
 - **SaltyNX** (masagrator): the overlay's shared-memory protocol.
 - **Dear ImGui** (Omar Cornut), **FFmpeg**, **libmspack** (Stuart Caie) and the other libraries listed in
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

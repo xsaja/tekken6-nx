@@ -314,3 +314,14 @@ open('MAINDATA.SAV', 'wb').write(data)
 
 Details of how it was found: [switch-port-log.md](switch-port-log.md), "Character select in 2D: a save setting, not a
 bug".
+
+## The red strip above the life bar
+
+Read from the game's code (2026-12-25), not compared with an Xbox 360. A red strip that slides outwards above a player's life bar,
+fading in and out, is the game's own and has no text: `sub_822EB6B8` draws sprite 125 (player 1) or 126 (player 2) at y = 57.3,
+centre 570 - (250 + 6.4167 t) for player 1, for 32 of every 120 frames, and writes no string. A console screenshot has it at x = 275,
+which is t = 7.
+
+It is drawn while the byte at +686 of the player is set. `sub_821C3270` sets it before a fight when (wins + losses + 31) is a multiple
+of 40, or while the counter at +609 is not 0. After such a fight `sub_821C3168` runs a draw of prizes (`sub_821C6230`: weighted
+tables and three reels of four symbols) and lowers the counter. What the game calls this state is not known.

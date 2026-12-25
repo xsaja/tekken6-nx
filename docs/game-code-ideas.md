@@ -140,7 +140,7 @@ loads), 9 (= 54), 12 (no sites in this game).
 |---|---|---|---|
 | 4 | The hand-picked copies (`banjo_hot_guest.cpp`, `hot/localized.txt`) mark their store cards per run of stores to a page, as the bulk shards do: they were written with the runs but marked at every store | `cpu/banjo_hot_card_runs.h` (new), `cpu/banjo_hot_guest.cpp` | CMake `RENUT_HAND_CARD_RUNS` |
 | 5 | The indirect-call dispatch table read base-relative: `(uintptr_t)base + (IMAGE_BASE + IMAGE_SIZE - 2 * CODE_BASE) + 2 * target`, one `add x, x, w, uxtw #1`, four instructions instead of five at every indirect call | `sdk/resources/templates/codegen/_indirect_call.inja` | CMake `RENUT_LOOKUP_BASE_RELATIVE` (`REX_LOOKUP_FUNC_PLAIN`) |
-| 6 | The reloads after calls forwarded by the call write summaries (ssasr-nx's `tools/call_reloads.py`, port 379) on by default | `tools/post_codegen.py` | `SSASR_CALL_RELOADS=0` at post-codegen |
+| 6 | The reloads after calls forwarded by the call write summaries (ssasr-nx's `tools/call_reloads.py`, port 379) on by default. Off in port 975 (2026-12-19: calls of named generated functions were invisible to it, N&B: 4,650 wrong forwards); port 976 makes it see them; **on again since port 977** | `tools/post_codegen.py` | `SSASR_CALL_RELOADS=0` at post-codegen |
 | 8 | A function's frame pointer: a local register written once, as r1 (plus a constant), before the function's first label and never handed on by reference, makes the stores through it stack stores (no card), as a store through r1 is. 224 card marks of the hot copies went through one, some in loops, where the card run's page then changed at every turn (the existing rule saw only `ea` stores on one straight line) | `tools/store_cards.py` | `RENUT_CARDS_FRAME_POINTERS=0` at post-codegen |
 | 10 | A card run's test at each store is one compare with the page shift folded in (`cmp wRun, wEa, lsr #12`) and the page change out of line: two instructions a store where there were three, and a same-page store falls through | `cpu/banjo_hot_card_runs.h` | CMake `RENUT_CARD_RUN_COMPARE` (`REX_CARD_RUN_PLAIN_COMPARE`) |
 | 11 | A member taking its registers by reference takes its caller's card run by reference too (`u32& rex_card_run`): no run of its own, no flush at its returns and end; its stores continue the caller's run, which the caller flushes at its own synchronising calls, fences, atomics and returns | `tools/localize_native.py`, `cpu/banjo_hot_common.h` (the run's variable in every build) | `RENUT_LOCALIZE_SHARED_CARD_RUN=0` at post-codegen |
@@ -671,6 +671,105 @@ hand native); the first letter before the text compare is called (16 % end there
 instructions: call arguments); vcmpbfp's two bits with BIT (three places in the game); store cards looked at twice (the checks are 2.0 % of the
 running instructions now); big pages (there since November, and this game's data is in the view that has them). **The processor's own
 counters** (cache misses, mispredicted branches): PMUSERENR_EL0 is 0 on every core, Horizon keeps them to itself.
+
+## Batch 6: the main thread (the user, 2026-12-14: "keep grinding out universal performance improvements on the cpu for guest (Game) code even if they are small"; "main thread game code"; "you can do deep and complex changes")
+
+Base port 778. Normal clocks, as batch 5. Three ideas, all exact, all on:
+
+| # | Idea | What it does here | Switch |
+|---|---|---|---|
+| 267 | The guest registers' place (`PPCContext*`) in x27 for all game code (`rex/ppc/fixed_ctx.h`, `tools/fixed_ctx.py`): no game function takes, saves or hands on that argument any more, and host code enters the game through one gate (`RexGuestCall`) | 37,900 functions a pushed register and a move shorter; a frame's calls 5 % fewer instructions | CMake `RENUT_FIXED_CTX`; `RENUT_FIXED_CTX_CHECK` compares it at every call; `tools/fixed_ctx_check.py` reads the finished program |
+| 268 | A vector's stack slot addressed by the stack pointer as it is, and a float read back out of a vector's slot taken from the vector's register (`tools/stack_vectors.py`); a single's conversion that only looks at zeros (`SingleToDoublePure`) | 2,043 accesses, 111 lanes; a load of four bytes out of a vector just stored waited for the store | CMake `RENUT_STACK_VECTORS` (`RENUT_LATE_FORMS_CHECK` compares, in a PC or a Switch build; since port 789) |
+| 271 | An argument is a value somebody put there (`tools/reg_liveness.py`): a volatile register that the last call destroyed, and nobody wrote since, is not read by the next call through a pointer | The copies loaded r4 to r10 back after a call and stored them before the next, garbage both times: register hand-overs left out 363,000 -> 537,000 (general), 962,000 -> 1,105,000 (float) | environment `RENUT_LIVENESS_LEFTOVERS=0` |
+
+| CPU seconds, three demos | Before | 267 (two runs) | 267, 268 | 267, 268, 271 |
+| --- | --- | --- | --- | --- |
+| Main thread | 96.60 | 96.25, 96.41 (-0.3 %) | 96.02 (-0.6 %) | 95.54 (-1.1 %) |
+| Draw thread | 82.66 | 82.47, 85.30 | 82.80 | 82.53 |
+| All threads | 266.38 | 265.65, 268.94 | 266.42 | 264.89 (-0.6 %) |
+
+**The lesson: instructions are no longer what the main thread waits for.** The model had promised 2 to 5 % for 267 alone. Of 4,400 samples of the main
+thread, taken where the oldest unfinished instruction stands, **62 % are at loads** (43 % words of the game's data, 11 % vectors, 8 % store
+cards), and integer work, 39 % of the instructions, has 11 %. What is saved at a call ran beside something that waited anyway.
+
+Traps of 267, each with its test (`tools/tests/fixed_ctx_test.py`): GCC 16 forgets that a register is taken when its declaration comes out of a
+precompiled header; `__restrict` on a context argument lets it assume that the register's way to the same memory does not exist; an LTO link needs
+`-ffixed-x27`.
+
+**Tried and dropped** (the model, some of them built): `preserve_none` for every guest function (+0.5 to +1.4 %); the memory's base or r1 in a fixed register
+too (+0.6, -0.3 %); every loop's barrier out (nothing in sum: some loops -19 %, others +21 %: out of registers); mispredicted branches (5 % at most, a
+long tail); r1 and r3 to r7 in registers between copies (no cycles in the model).
+
+## Batch 7: the hottest loops (2026-12-15)
+
+Base port 786. 145,000 samples of the main thread at normal clocks, added up by machine loop instead of by function: 88 % are in loops, the ten
+hottest have a third. Three general shapes came out of reading them:
+
+| # | Idea | What it does here | Switch |
+|---|---|---|---|
+| 272 | A loop whose only stores are checked ones (idea 215): neighbouring checks make one branch, the card is marked only with a store made, and what the loop loads from a place that stays the same is kept in a local and loaded again after a store (`tools/silent_stores.py`, `loops`) | The second hottest loop, 5.9 % of the main thread: "clear a byte and a word in each of 750 objects". 33 instructions a round -> 22, eight loads -> four; 13.1 -> 9.1 cycles in the processor's model | environment `RENUT_SILENT_LOOPS` |
+| 273 | A whole-number word read back from a vector just stored on the stack is the vector's lane (`tools/stack_vectors.py`, `REX_STACK_WORD`) | The flags of a vector comparison, read as three words: the words at 4 and 12 waited until the store was in the cache, three quarters of the loop's time | CMake `RENUT_STACK_VECTORS` |
+| 274 | A vector made of two or three words just stored, and one that lay there, is put together from the registers and a load of four bytes (`tools/stack_forward.py`) | 24 -> 39 places; x, y and z worked out, w stays | environment `RENUT_STACK_FORWARD_FOUR=1`: four words only |
+
+**What a prefetch costs** (`tools/prefetch_price.py`): 6.9 % of those samples are at prefetch instructions, 3.7 % at loads made only for one. (Not a gain to
+have: without them the main thread was 11.7 % slower, port 790.)
+docs/memory-predictor.md, "Checking on the console".
+
+## Batch 8: the finished tree's own text (the user, 2026-12-17: "100 universal codegen ideas"; 27 in)
+
+Base port 906. Ideas 275 and up, written as text edits of the **finished** generated tree (after every step of `tools/post_codegen.py`, so each is
+written against the text the console runs): the hot copies' `f_` bodies and the generated header. Each had to be exact and universal (a rule about
+code shapes, no game's addresses), no compiler flag and no hand native. A predictor (every hot unit compiled with the edit, main thread x 0.90,
+draw thread x 1.20 against the Katamari profile) kept an idea when main + draw saved at least 0.01 ms a frame and the main thread was not slower, and
+of several forms of one rule only the best; the console then ran them in groups. "Group 2", the 27 below, were built together from the base's finished tree and
+compared on the console with the same tree without them (Beautiful Katamari): **main thread -1.4 %, job pool -1.5 %, render thread -2.0 %**.
+
+All 27 are one step now, `tools/codegen_batch8.py`, the last step that touches `app/generated` (after `fixed_ctx.py`), in the order they were
+tested. Each edit is exact, has its own place in the switch (`RENUT_CODEGEN_BATCH8=0` leaves the step out; `RENUT_CODEGEN_BATCH8_OFF=i310,i412` leaves these out;
+`RENUT_CODEGEN_BATCH8=i310,i412` runs only these; `--list` names them), changes nothing when its text is not there, and when its anchor in the
+header is missing is skipped whole. Run again on its own output it changes nothing (`codegen_batch8.stamp` beside the generated files holds the
+output's hash; every edit is idempotent alone with one order effect, idea 297 run after 412 would lower 282 of 412's merged cards, so a repeat run is not made).
+`tools/tests/codegen_batch8_test.py` has a case for each, the switches, and (when the batch's scratch tree is at hand) the proof that the tool's output
+equals what the 27 scripts made of that tree, 3,195 files byte for byte. No app source file is touched: the macros the edits need go to the header.
+
+| # | Idea | What it does here | Switch |
+|---|---|---|---|
+| 310 | A negative displacement from the stack pointer shares the base add (`REX_R1`, `REX_ADDR_D` in the header) | `REX_STACK_RANGE` puts r1 in [0x10000, 0x7F000000), so `r1 + d` for \|d\| < 0x8000 never wraps: base + zext(r1) + d is the address the one-`sub`-per-access form made. 32,071 sites (prologue saves, back chain, LR slot). Predictor main -0.27 %, draw -0.94 % | `i310` |
+| 319 | A displacement-0 access nothing else addresses nearby takes the plain register-indexed form | `ldr w, [x20, w, uxtw]` where the barrier's shared add made `add; ldr`. 15,333 sites. Main -0.03 %, draw -0.28 % | `i319` |
+| 295 | A load of bytes the straight stretch just stored is made from the stored values (292 to 295, the best form) | The A57 cannot forward a word out of a doubleword or a doubleword out of two words; the load waited for the stores to leave the buffer. 93 loads (XDK `copysign`, `frexp`, `ldexp`). Neutral | `i295` |
+| 297 | A group's store card at the base register's page (card P covers P + 1, idea 15) | No add of d in front of the card's page shift. 2,923 cards. Neutral | `i297` |
+| 348 | Two `stfs` with 1 to 7 plain statements between as one 8-byte store | `uzp1; rev32; str d` for two `fcvt; rev32; str s`; GCC cannot pair them (its stores may alias). 789 pairs. Below the bar alone (the C ideas 345-358 each -0.04 to +0.05 % main) | `i348` |
+| 349 | `fmadds`' exact-single test as float compares | `fcmp; fccmp; fccmp` for six moves and bit compares; the same branch for every operand but a NaN, which gives the same bits either way. 650 sites. Main -0.04 % | `i349` |
+| 350, 351 | Ten constant word shuffles (`vpermwi128`) as two NEON permutes | `adrp; ldr q; tbl` and a register for the constant become REV64 + EXT / DUP / ZIP / UZP, the first closed to the combiner by an empty asm. 86 and 266 sites. Main -0.03 % each | `i350`, `i351` |
+| 352 | A two-lane `vrlimi` blend as two lane copies | INS, INS for `tbl2` + literal + two moves. 52 sites. Main -0.03 % | `i352` |
+| 353 | The three-lane dot product's mask as a lane insert of zero | `ins v.s[k], wzr` for `adrp; ldr q; and` (`vmsum3fp128`'s 0xEF). 214 uses. Below the bar alone | `i353` |
+| 354 | `vperm` by an `lvsl` control: no AND with 0x1F | The table's rows are 0x00 to 0x1E, so the clamp never acts. 320 sites. Below the bar alone | `i354` |
+| 355 | `lvx, lvx, lvsl, vperm` of one address as one unaligned load | `ldr q` and the swap, reading only the 16 bytes the original read. 102 sites. Below the bar alone | `i355` |
+| 356 | The byte reversal of a vector load as REV64 + EXT closed to the combiner | No 16-byte mask from memory (34 reloads in one hot function). 3,910 sites. Main -0.04 % | `i356` |
+| 358 | The XDK memcpy's unaligned copy loop: the `vperm` of two blocks as one unaligned load | `ldur q` + `str q` for two block loads, two reversals, a `tbl2`, a pair and a reversal. 78 loops. Main -0.02 % | `i358` |
+| 359 | The vec3 load (`lvlx, lvrx, vsldoi, vor`) as one unaligned load | One `ldr q` and the swap where the address is 0 or 4 to 15 mod 16, the original statements where it is 1 to 3. 98 sites. Main -0.09 % (-0.008 ms) | `i359` |
+| 361, 362 | `vslh`, `vsrah`, `vslb` after the generator's own mask: the NEON shift without the clamp | The count is 0 to 15 (0 to 7) already. 1,856 and 62 sites, none in the main thread's top 120 functions. Neutral | `i361`, `i362` |
+| 380 | The site words keep the target in the low half | `cmp w, w` for `lsr; cmp`; the function is `anchor + (word >> 32)`. Main -0.01 %, draw -0.03 % | `i380` |
+| 381 | `RexSiteAnchor` on a page of its own, the function address by one `adrp` | No `add :lo12:` at an indirect call that finds its target in a word. Main -0.04 %, draw -0.12 % | `i381` |
+| 382 | `RexCallTarget` only looks up and jumps (the miss path is its own function) | 21 instructions and a frame became 14 and none. Neutral alone; 380 + 381 + 382 together main -0.06 %, draw -0.17 % | `i382` |
+| 384 | The calls through a pointer with no site word share `RexCallTarget` | 1,591 sites lose their own copy of the table lookup (1,018 instructions in `sub_82798C08` alone, 5 % of its code, in the 48 KB instruction cache). Main -0.34 %, draw -0.28 % (-0.029 ms, -0.022 ms: the best of the group) | `i384` |
+| 412 | One card statement for the stores a branch exit or a pointer bump cut in two | The exits mark the earlier card themselves, so no path leaves a store unmarked; all bytes within 4,096 of the lowest. 383 merges (the unrolled clear and copy tails). Main -0.02 %, draw -0.03 % | `i412` |
+| 414 | Two to four prefetch-trail visits of a stretch in one asm | One load and one store of the ring pointer for the run; the ring holds the same entries. 125 runs. Main -0.00 %, draw -0.02 % | `i414` |
+| 451 | `x == 0` / `x != 0`: probability .5 on the `goto` | GCC says 34 %; the census has them taken 40 to 57 %. 16,320 sites. Main -0.25 %, draw -1.36 % | `i451` |
+| 449 | The branch after a floating compare: probability .7 | Taken 70 to 94 % in the census (skips of work). 2,333 sites. Neutral | `i449` |
+| 454 | The compare-and-swap's retry: probability .05 (.95 for the other sense) | The reservation is nearly always still held. 960 sites. Neutral | `i454` |
+| 456 | The promoted-call chain's later arms `[[unlikely]]` | Only the first arm had a hint; the last is the shared `RexCallTarget`. 3,966 sites. Neutral | `i456` |
+
+The hints (449, 451, 454, 456) change what GCC believes about a branch, never what the code computes.
+
+**What did not go in** (the other 90 or so of the batch, from the predictor's screen): losers and weaker forms of the rules above. The pointer-sharing family
+(275 to 291, 299 to 308) made one address pointer per register in a stretch: all of its gain is the stack's, which 310's form takes more cheaply, and the heap
+registers alone were slower (main +0.06 to +0.11 %, draw +0.3 to +0.7 %). Narrowing registers to 32-bit locals (314, 315, 318) cost the draw thread 0.7 to 1.3 %.
+Zero-displacement forms for loads or stores alone (320 to 324) and `divwu`'s zero-extended result (322) cost the draw thread 0.4 to 0.8 %; a card at the base page for
+stores (296, 298), a loop latch and counted-loop hints (453, 458), a greater-than-constant hint (450) and the census forms (455, 457) cost the draw thread 0.1 to 1.1 % or
+the main thread 0.5 %; pairs of `lfd` (360) and `lvlx` of just-stored words (363) lost a little; the census counts (441) are one game's data, left out of a
+universal batch, and a hand native (459) is not a codegen idea. Forms of a rule that went in (292 to 294, 299 to 304, 311, 313, 410, 411, 413, 415 to 418, 452) were
+left for the best form. The predictor's whole table stays with the batch's notes.
 
 ## What the other ports found (2026-12-09)
 

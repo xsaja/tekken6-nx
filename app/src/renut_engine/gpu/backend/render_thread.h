@@ -35,6 +35,9 @@ void SetBeforePushHook(void (*hook)());
 // banjo-nx (2026-11-23, banjo_renut_tile_twin_merge): a second such hook, called before the first. pgr4-nx (2026-12-11,
 // A/B 611): 'armed', when given, is false whenever the hook would do nothing (the push then skips the call).
 void SetBeforePushHook2(void (*hook)(), const std::atomic<bool> *armed = nullptr);
+// Port 796 (queued.cpp's held resolve clears, renut_resolve_clears_held): a third such hook, called first; 'armed' false
+// whenever it would do nothing.
+void SetBeforePushHook3(void (*hook)(), const std::atomic<bool> *armed);
 // pgr4-nx (2026-12-11, A/B 611): the push's switches on one line, once a frame (queued.cpp's RefreshDrawHot).
 void RefreshPushHot();
 // banjo-nx (2026-11-23): one of the two hooks now (1: SetBeforePushHook's, 2: SetBeforePushHook2's), when set: work held
@@ -79,7 +82,18 @@ std::string SubmitWorkerReport();  // "; submit worker: ..." for the 10 s report
 // with CallbacksRun, which writes the fence completions that waited for it.
 void QueueCallbackMarker(uint64_t seq);
 uint64_t CallbacksReached();
+// renut-ultimate (2026-12-18, A/B 702): CallbacksReached without the lock: the value as last stored, never more than
+// the locked look's (a look a moment old).
+uint64_t CallbacksReachedSoFar();
 void CallbacksRun(uint64_t seq);
+
+// pgr3-nx (2026-12-02, the per-draw batch's #119, pgr3_fills_off_thread): guest reads the render thread handed to
+// another thread (the kick's vertex conversions, on the ring cleaner), numbered from 1 in the order handed. A fence
+// completion queued after such a hand-over is written only once those reads are done (the game may rewrite what they
+// read once it sees the fence), and Drain waits for them too. NoteDeferredReads: the render thread, after handing over
+// 'seq'; DeferredReadsDone: any thread, once every read up to 'seq' is done.
+void NoteDeferredReads(uint64_t seq);
+void DeferredReadsDone(uint64_t seq);
 
 // Waits up to 'timeout' for the render thread to complete another fence or
 // reach another callback. Returns false when it is not running (nothing would

@@ -85,6 +85,12 @@ REXCVAR_DECLARE(int32_t, banjo_background_compile_core);
 // Port 681 (prototype-nx, 2026-12-09, the renderer's report on the game thread: 3.1 ms on average, 15 ms at worst):
 // the seconds between the renderer's reports in the log; 10: as before.
 // Port 744 (prototype-nx r111, 2026-12-10): 0, no report at all, nor the per-draw counts only it reads.
+// Port 954 (hydro-thunder-nx 92606f50, 2026-12-14; its Crimson Skies' "Report" level): measuring pacing without the report's own cost.
+REXCVAR_DEFINE_BOOL(renut_report_pacing_only, false, "Banjo/Renut",
+                    "The renderer's periodic report is only its frame-pacing lines (and the [display] line), at warning level "
+                    "(measure pacing with log_level \"warn\" and nothing else logged or built: the full report costs about 95 ms "
+                    "on the game thread). false: the full report, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(prototype_report_seconds, 10, "Banjo/Renut",
                      "Ports 681 and 744 (prototype-nx): seconds between the renderer's reports in the log (the [renut] "
                      "N s lines and the ones with them; built on the game thread), 10 at least. 10: as before; 0: none, "
@@ -430,7 +436,34 @@ REXCVAR_DEFINE_INT32(banjo_renut_smaa_quality, 1, "Banjo/Enhancements",
 REXCVAR_DEFINE_DOUBLE(banjo_renut_smaa_threshold, 0.1, "Banjo/Enhancements",
                       "banjo_renut_smaa's luma edge threshold (SMAA's presets: 0.15 low, 0.1 medium and high, 0.05 "
                       "ultra): lower finds more edges (and softens more texture detail)");
-REXCVAR_DEFINE_STRING(banjo_renut_smaa_after_ps, "D1B17C6623378102", "Banjo/Enhancements",
+// Port 821 (tekken6-nx, 2026-12-06): Tekken's copy shader also copies into 1024x576 targets earlier in some frames (dialog
+// screens); only a draw into a target at least this wide (guest pixels) is the final composite.
+REXCVAR_DEFINE_INT32(banjo_renut_composite_min_width, 0, "Banjo/Enhancements",
+                     "banjo_renut_smaa_after_ps: a composite draw counts only when its target is at least this many "
+                     "guest pixels wide (0 = any, the default). Tekken 6: 1280, the front target; its copy shader also "
+                     "writes 1024x576 targets in some frames")
+    .range(0, 8192);
+// The user (2026-12-18, "figure out how to hook SMAA, FXAA and upscaling for katamari"): Beautiful Katamari's frame (an emulator
+// draw log): the 3D scene into one target, two blur passes and the depth-of-field composite (464A90A8C7EB2388) into a second,
+// a copy of that (1A1FE07D0DD2A67A) back into the first, the HUD over it, and the same copy shader once more into the second
+// target, which goes to the front buffer. The copy shader is also the 2D menus' final copy: as the composite it counts only
+// after the depth-of-field composite (banjo_renut_composite_after_ps); and the final copy follows the redirect to the display's
+// resolution (banjo_renut_ui_follow_ps), or the frame went back to the internal resolution before the screen.
+REXCVAR_DEFINE_STRING(banjo_renut_composite_after_ps, "", "Banjo/Enhancements",
+                      "banjo_renut_smaa_after_ps: pairs COMPOSITE:EARLIER (16-digit hex pixel shader hashes, comma "
+                      "separated): the composite shader counts only in a frame where a draw by EARLIER came before it "
+                      "(a copy shader that other frames, 2D menus, also use). Empty (the default): every listed "
+                      "composite counts. Katamari: 1A1FE07D0DD2A67A:464A90A8C7EB2388")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_STRING(banjo_renut_ui_follow_ps, "", "Banjo/Enhancements",
+                      "Internal resolution: pixel shaders (hex hashes, comma separated) of a final copy. After the "
+                      "frame's composite has been scaled to the display's resolution, a draw by one of these into "
+                      "another target of the composite target's size and format (once a frame) gets a target at the "
+                      "display's resolution too, and the rest of the frame's lookups of that target answer it (the "
+                      "copy to the front buffer's target). The draw must write the whole target. Empty (the default): "
+                      "off. Katamari: 1A1FE07D0DD2A67A")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_STRING(banjo_renut_smaa_after_ps, "981A6A58F2ABFA42", "Banjo/Enhancements",
                       "banjo_renut_smaa: pixel shaders (16-digit hex hashes, comma separated) whose draw is the frame's "
                       "final composite; SMAA runs on its target right after it, once a frame. N&B: 981A6A58F2ABFA42, "
                       "the bloom and depth-of-field composite before the HUD (emulator trace of 2026-10-21). "
@@ -441,12 +474,6 @@ REXCVAR_DEFINE_DOUBLE(tekken_glare_scale, 1.0, "Banjo/Enhancements",
                       "NOT exact, on request: the strength of the game's glare, the soft halo its post-processing adds "
                       "around bright areas (strongest on bright stages such as Mystical Forest, around white "
                       "clothes). 1 = the game's own; 0.5 half; 0 none. Live (the game menu changes it at once)");
-// tekken6-nx (2026-12-06): Tekken's copy shader (D1B17C6623378102) also copies into 1024x576 targets earlier in some
-// frames (dialog screens); only a draw into a target at least this wide (guest pixels) is the final composite.
-REXCVAR_DEFINE_INT32(banjo_renut_composite_min_width, 1280, "Banjo/Enhancements",
-                     "banjo_renut_smaa_after_ps: a composite draw counts only when its target is at least this many "
-                     "guest pixels wide (0 = any). Tekken: 1280, the front target; its copy shader also writes "
-                     "1024x576 targets in some frames");
 // ssasr-nx (2026-12-01, for 1.0.1; the user: "make SMAA apply to 3d menu elements which it currently doesn"): composites
 // SMAA also follows that are not the gameplay frame's (the menus' own: SSASR's 3D menus composite with D6F2FBF7B8B8BD8C,
 // the race's shader with other constants). banjo_renut_smaa_after_ps also says which frames are gameplay (the internal
@@ -493,15 +520,39 @@ REXCVAR_DEFINE_INT32(banjo_renut_upscale_filter, 0, "Banjo/Enhancements",
                      "Resolution 1 (pgr4-nx 2026-12-11: EASU's edge-adaptive upscale, then RCAS's sharpening, "
                      "renut_fsr_sharpness; render/ui_scale.cpp), 3 = nearest (the nearest texel: the cheapest pass, "
                      "blocky), 4 = the Switch GPU's 2D engine scaling linearly (no shader), 5 = FSR 1 Lite (pgr4-nx "
-                     "2026-12-11: EASU alone, no RCAS: cheaper, a little softer). The game menu's Upscaling row: 3, 0, "
-                     "2 (FSR Full) or 5 (FSR Lite)")
-    .range(0, 5);
+                     "2026-12-11: EASU alone, no RCAS: cheaper, a little softer), 6 = MAKO Scaler (the user 2026-12-18: "
+                     "MAKO's one-pass sharpened cubic with anti-ringing and bounded sharpening, renut_mako_sharpness; "
+                     "shaders/host/ui_upscale_mako_ps.hlsl). The game menu's Upscaling row: 3, 0, 2 (FSR Full), 5 "
+                     "(FSR Lite) or 6 (MAKO)")
+    .range(0, 6);
 // pgr4-nx (2026-12-11, the user: "could we also add FSR1 as an upscaling option ... also optimise as much as possible"):
 // RCAS's sharpness in stops (AMD's scale: 0 the sharpest, each stop halves it), with banjo_renut_upscale_filter 2.
 // pgr4-nx (2026-12-11, the user: FXAA at 40-45 % of SMAA's cost, FSR 1 at 40-45 % of its first form's): the thresholds
 // that decide which pixels take the full filter. FSR: a pixel whose taps' green spans less than renut_fsr_flat takes
 // the bilinear sample (EASU) or stays as it is (RCAS). FXAA: an edge needs a contrast of renut_fxaa_threshold against
 // its brightest luma, and at least renut_fxaa_threshold_min.
+// The user (2026-12-18, "can we add mako spatial upscaling as an option to the base ... we don't need it's smaa"): MAKO Scaler's
+// sharpening (github.com/eugeniosegala/MAKO, GPL-3.0-or-later), with banjo_renut_upscale_filter 6.
+REXCVAR_DEFINE_DOUBLE(renut_mako_sharpness, 0.8, "Renut",
+                      "MAKO Scaler (banjo_renut_upscale_filter 6): its sharpening, 0 (none: the clamped cubic with "
+                      "anti-ringing alone) to 1; MAKO's own default 0.8")
+    .range(0.0, 1.0);
+// The user (2026-12-18, "I want it to be as cheap as FSR 1 full at minimum ... do all 4 on by default"): MAKO's fast form and
+// its flat test.
+REXCVAR_DEFINE_BOOL(renut_mako_fast, true, "Renut",
+                    "MAKO Scaler (banjo_renut_upscale_filter 6), its fast form: the middle of its nine taps from the four "
+                    "texels it loads anyway, and on the deko3d back end its source a bound texture (uam's short loads: "
+                    "304 instructions and 53 registers against 316 and 72); the same filter. false: the plain port "
+                    "(shaders/host/ui_upscale_mako_ps.hlsl)");
+REXCVAR_DEFINE_BOOL(renut_mako_fp16, true, "Renut",
+                    "MAKO Scaler's fast form on the deko3d back end: its eight samples summed in packed halves (TEXS.F16, uam "
+                    "patch 19): 292 instructions and 48 registers against 304 and 53; the sum to about 1/2048 of its size. "
+                    "false: the FP32 fast form. No effect on the PC back ends");
+REXCVAR_DEFINE_DOUBLE(renut_mako_flat, 1.0 / 32.0, "Renut",
+                      "MAKO Scaler's fast form: where the 2x2 texels around a pixel span less than this in R, G and B, "
+                      "their bilinear sample (as FSR 1's renut_fsr_flat; NOT exact: MAKO's result there differs from it by "
+                      "less than twice this); 0: every pixel filtered")
+    .range(0.0, 0.25);
 REXCVAR_DEFINE_DOUBLE(renut_fsr_flat, 1.0 / 32.0, "Renut",
                       "FSR 1 (banjo_renut_upscale_filter 2): a pixel whose neighbourhood's green spans less than this "
                       "takes the bilinear sample in EASU and no sharpening in RCAS (cheaper, the same picture where "
@@ -536,7 +587,8 @@ REXCVAR_DEFINE_BOOL(renut_fsr_masked, false, "Renut",
 // renut_diag_bench_cycle_reports GPU profile reports (renut_gpu_profile on), then the next, round. Each report's line
 // names its phase ("[cycle aa:smaa]"); the first of a phase mixes the two (frames in flight): the reader skips it.
 REXCVAR_DEFINE_STRING(renut_diag_bench_cycle, "", "Renut/Diagnostics",
-                      "Diagnostics: settings in turn at the GPU profile's reports (aa:off|smaa|fxaa, up:N, msaa:N, fu:N, su:N, fc:N, fm:N, "
+                      "Diagnostics: settings in turn at the GPU profile's reports (aa:off|smaa|fxaa, up:N, msaa:N, fu:N, su:N, fc:N, fm:N, mf:N "
+                      "(MAKO: 0 plain, 1 fast, 2 fast without the flat test, 3 FP16), "
                       "separated by commas); empty off")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(renut_diag_bench_cycle_reports, 4, "Renut/Diagnostics",
@@ -1144,6 +1196,15 @@ REXCVAR_DEFINE_BOOL(renut_draw_round3_keeps, true, "Renut",
                     "A/B 550, 553, 555, 556, 561, 567 and 570 each")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Port 798 (2026-12-15): the prefetch rule group the in-run A/B has off this half (targets 630 to 639: groups 1 to 10 of
+// app/src/cpu/hot/prefetch_ab.txt), read by the rules of a RENUT_PREFETCH_AB build (tools/prefetch_ahead.py). 0: none.
+extern "C" {
+int rex_pf_ab_off_ = 0;
+// 2026-12-17 (the redesign table's T14): 1 while the in-run A/B has target 660 off: the run-ahead helper (sdk/src/core/runahead.cpp)
+// then reads the rings and asks for nothing.
+int rex_runahead_ab_off_ = 0;
+}
+
 namespace banjo::renut_gpu {
 
 bool DrawRound3KeepsOn_slow_() {  // port 659
@@ -1345,6 +1406,83 @@ uint64_t StageThreadTicks() {
 const char *AbName(int target) {
   switch (target) {
   case 1: return "banjo_renut_precise_barriers";
+  // renut-ultimate (2026-12-18): the host30 groups (host30_ab.h), for a steady scene.
+  case 682: return "host30 split: switches and bytes from lines (724, 726, 728, 730, 732, 733)";
+  case 685: return "host30 split: list and index lines (753, 758)";
+  case 695: return "host30 ideas 700-719 together (the first rounds)";
+  case 696: return "host30 round 2's kept ideas together (724, 726, 728, 730, 732, 733)";
+  case 697: return "host30 ideas 735-749 together (renut_host_round3)";
+  case 698: return "host30 round 4's kept ideas together (753, 758)";
+  case 699: return "every host30 idea together";
+  // renut-ultimate (2026-12-18): Katamari's draw thread, its host code.
+  case 700: return "the draw's four kept binding answers (renut_binding_cache4)";
+  case 701: return "AddRef / Release ask for the next call's header (renut_refcount_prefetch_ahead)";
+  case 702: return "the ready callbacks looked at without a lock (renut_callbacks_front_seq)";
+  case 703: return "AddRef without a barrier (renut_refcount_relaxed)";
+  case 704: return "Release without a barrier (renut_refcount_release_relaxed)";
+  case 705: return "the binding table's probes as plain loads (renut_binding_probes_relaxed)";
+  case 706: return "the chain's line asked for at a draw's start (renut_chain_line_ahead)";
+  case 707: return "a capture's copied vertices' storage asked for first (renut_capture_copy_ahead)";
+  case 708: return "the chain lock's kind kept in the lock (renut_chain_mutex_latched)";
+  case 709: return "the push's 'started' from the push line (renut_push_started_line)";
+  case 710: return "MarkUnmarkedGroups skipped from the chain line (renut_chain_line_switches)";
+  case 711: return "StagingOn from the chain line (renut_chain_line_switches)";
+  case 712: return "the retired layout guard skipped from the chain line (renut_chain_line_switches)";
+  case 713: return "TakeTwinCapture skipped from the chain line (renut_chain_line_switches)";
+  case 714: return "NoteDrawer's look on the draw line (renut_drawer_note_hot)";
+  case 715: return "DeltasOn from the chain line (renut_chain_line_switches)";
+  case 716: return "RunReadyCallbacks' first look in the draw (renut_chain_line_switches)";
+  case 717: return "AddRef / Release through the hook's base (renut_refcount_hook_base)";
+  case 718: return "AddRef / Release ask two calls ahead (renut_refcount_prefetch_two)";
+  case 719: return "the setters' headers asked two calls ahead (renut_header_prefetch_two)";
+  case 724: return "the binding lookup's switches from the draw (renut_host_round2)";
+  case 726: return "the capture's marks slot from the setter line (renut_host_round2)";
+  case 728: return "the narrowed state tags' switch skipped once off (renut_host_round2)";
+  case 730: return "the capture's stack mode read only off its fast path (renut_host_round2)";
+  case 732: return "the draw's device bytes from the setter line (renut_host_round2)";
+  case 733: return "the backlog cap from the round line (renut_host_round2)";
+  case 735: return "the blend controls as grouped compares (renut_host_round3)";
+  case 736: return "SsFilter's memo for the drawing device (renut_host_round3)";
+  case 737: return "the capture's device bytes from the setter line (renut_host_round3)";
+  case 738: return "Measure's A/B 245 test from the round line (renut_host_round3)";
+  case 739: return "Fresh's binding reset switch from the round line (renut_host_round3)";
+  case 740: return "SetViewport's words as grouped compares (renut_host_round3)";
+  case 741: return "SetScissorRect's words as grouped compares (renut_host_round3)";
+  case 742: return "SetSurfaceInfo's scissor reset as one grouped compare (renut_host_round3)";
+  case 743: return "SetPredication's words as grouped compares (renut_host_round3)";
+  case 744: return "SetStreamSource's fetch words as one grouped compare (renut_host_round3)";
+  case 745: return "the kernel fast paths' object table kept (renut_host_round3)";
+  case 746: return "the kernel's block hook from the kernel fast line (renut_host_round3)";
+  case 747: return "the draw's queue path switch from the round line (renut_host_round3)";
+  case 748: return "delta storage sized to its capacity at once (renut_host_round3)";
+  case 749: return "resolves' and clears' inline first looks (renut_host_round3)";
+  case 753: return "Begin*Vertices index storage asked for before its copy (renut_host_round4)";
+  case 758: return "the setter and refcount lists' lines asked for once a line (renut_host_round4)";
+  // pgr3-nx (2026-12-14): its per-draw batch's items on this base.
+  case 413: return "pgr3_fills_off_thread";
+  case 421: return "pgr3_fetch_copies_off_thread";
+  case 428: return "pgr3_viewport_skip";
+  case 430: return "pgr3_ring_prefetch_l2";
+  case 432: return "pgr3_gpu_diag_nofill (off half: no pixels)";
+  case 433: return "pgr3_post_handover";
+  case 450: return "pgr3_gpu_raw_vertex_inputs";
+  case 451: return "pgr3_gpu_view_cull";
+  case 452: return "diagnostic: the scene's depth kept from the frame before (off half; parked only)";
+  case 442: return "diagnostic: vertices and indices from one small buffer (off half)";
+  case 443: return "diagnostic: indices from one small buffer (off half)";
+  case 444: return "diagnostic: vertices from one small buffer (off half)";
+  case 445: return "diagnostic: a trivial vertex shader (off half)";
+  case 446: return "diagnostic: nothing rasterized (off half)";
+  case 448: return "diagnostic: the vertex shader before kept (off half)";
+  case 449: return "diagnostic: every indexed draw twice (off half)";
+  case 447: return "diagnostic: two vertex inputs fetched, the others constants (off half)";
+  case 434: return "diagnostic: no pixel constant updates (off half)";
+  case 435: return "diagnostic: no texture handles (off half)";
+  case 436: return "diagnostic: no vertex / index buffer binds (off half)";
+  case 437: return "diagnostic: shader binds twice (off half)";
+  case 438: return "diagnostic: no indexed draws (off half)";
+  case 439: return "diagnostic: constant updates twice (off half)";
+  case 440: return "diagnostic: no pixel shader binds (off half)";
   case 2: return "render thread pin (banjo_ring_core)";
   case 3: return "banjo_renut_shared_dedupe";
   case 4: return "banjo_renut_push_point_only";
@@ -1631,6 +1769,22 @@ const char *AbName(int target) {
   case 611: return "the draw push's switches from one line, the tile twin hook only when armed (renut_push_hot_line)";
   case 612: return "the drawing device's slot and bytes from the setter line in DeviceAt (renut_setter_device_cached)";
   case 613: return "the multisampled colour resolves drawn, not the 2D engine's (renut_ms_resolve_draw, port 752)";
+  case 620: return "a resolve's clear held while the next resolves read other strips (renut_resolve_clears_held, port 796)";
+  case 621: return "the held strips joined into one resolve (renut_resolve_joins, port 796)";
+  case 622: return "the held strip clears joined into one clear (renut_resolve_clear_joins, port 797)";
+  // LSFG GPU round (2026-12-17; backend/lsfg_present.cpp, whose "[lsfg A/B]" lines carry LSFG's own GPU time).
+  case 640: return "LSFG's dispatches in waves (renut_lsfg_waves)";
+  case 641: return "LSFG's last pass straight into the display image (renut_lsfg_direct_out)";
+  case 642: return "LSFG's real frame shown from the history image (renut_lsfg_real_from_history)";
+  case 649: return "LSFG's generated frame scaled by the present thread's blit (renut_lsfg_scale_at_present)";
+  case 650: return "LSFG's picture drawn straight into the history image (renut_lsfg_draw_into_history)";
+  case 652: return "LSFG's picture drawn into a kept target the real frame is shown from (renut_lsfg_draw_into_slot)";
+  case 653: return "LSFG's same-format copies through the 2D engine's blit (renut_lsfg_blit_copies)";
+  case 660: return "the run-ahead helper's asks (memory_runahead, T14)";
+  case 661: return "the SDK library natives ported from PGR4 (katamari_sdk_natives_off)";
+  case 662: return "the hand natives' 16-byte moves through NEON (T4; the off half: the memcpy form)";
+  case 630: case 631: case 632: case 633: case 634: case 635: case 636: case 637: case 638: case 639:
+    return "a group of the prefetch rules (app/src/cpu/hot/prefetch_ab.txt, a RENUT_PREFETCH_AB build; port 798)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);
@@ -1701,6 +1855,8 @@ void AbApply(int target, bool on) {
 #if !defined(SSASR_NO_AB)
   g_ab_off.store(on ? 0 : target, std::memory_order_relaxed);
   g_ab_off_plain = on ? 0 : target;  // banjo-nx (2026-11-20, batch #3)
+  rex_pf_ab_off_ = !on && target >= 630 && target <= 639 ? target - 629 : 0;  // port 798: a prefetch rule group
+  rex_runahead_ab_off_ = !on && target == 660 ? 1 : 0;                           // T14: the run-ahead helper's asks
 #else
   (void)target;
   (void)on;
@@ -1853,6 +2009,15 @@ void StatsGameFrame() {
                              std::memory_order_relaxed);
     }
   } report_clock;
+  // Port 954: only the pacing lines, at warning level (renut_report_pacing_only).
+  static const bool pacing_only = REXCVAR_GET(renut_report_pacing_only);
+  if (pacing_only) {
+    REXLOG_WARN("[renut] {}", renut::frame_stats::PacingReport());
+    if (const std::string display = banjo::display_sync::Report(); !display.empty())
+      REXLOG_WARN("[display] {}", display);
+    g_stats.last_report = now;
+    return;
+  }
   if (const uint64_t us = g_last_report_us.load(std::memory_order_relaxed))
     REXLOG_INFO("[renut] the last 10 s report took {:.2f} ms on the game thread (blur-nx audit #31)", double(us) / 1000.0);
   BanjoTlbTestTick();
@@ -2128,6 +2293,7 @@ void StatsGameFrame() {
                       case 3: return "nearest";
                       case 4: return "2D engine";
                       case 5: return "FSR 1 Lite";
+                      case 6: return "MAKO";
                       default: return "bilinear";
                     }
                   }(), scaled, full, depth, kept);
@@ -2443,12 +2609,15 @@ std::vector<BenchPhase> &BenchPhases() {
       else if (key == "up" || key == "msaa" || key == "fu" || key == "su" || key == "fc" || key == "fm")
         out.push_back({key == "up" ? 1 : key == "msaa" ? 2 : key == "fu" ? 3 : key == "su" ? 4 : key == "fc" ? 5 : 6,
                        std::atoi(val.c_str()), item});
+      else if (key == "mf")  // the user (2026-12-18): MAKO's form (MakoFastOn, MakoFlat)
+        out.push_back({7, std::atoi(val.c_str()), item});
     }
     return out;
   }();
   return phases;
 }
-std::atomic<int32_t> g_bench_aa{-1}, g_bench_up{-1}, g_bench_msaa{-1}, g_bench_fused{-1};  // (kind 3 "fu")
+std::atomic<int32_t> g_bench_aa{-1}, g_bench_up{-1}, g_bench_msaa{-1}, g_bench_fused{-1};
+std::atomic<int32_t> g_bench_mako{-1};  // the user (2026-12-18): "mf:N" (MakoFastOn, MakoFlat)  // (kind 3 "fu")
 std::atomic<int32_t> g_bench_smaa_fused{-1};  // (kind 4 "su")
 std::atomic<int32_t> g_bench_fxaa_copy{-1}, g_bench_fsr_masked{-1};  // (kind 5 "fc", 6 "fm")
 std::atomic<int32_t> g_bench_phase{-1};
@@ -2464,6 +2633,7 @@ void ApplyBenchPhase(int32_t index) {
   g_bench_smaa_fused.store(p.kind == 4 ? p.value : -1, std::memory_order_relaxed);
   g_bench_fxaa_copy.store(p.kind == 5 ? p.value : -1, std::memory_order_relaxed);
   g_bench_fsr_masked.store(p.kind == 6 ? p.value : -1, std::memory_order_relaxed);
+  g_bench_mako.store(p.kind == 7 ? p.value : -1, std::memory_order_relaxed);  // the user (2026-12-18)
   g_bench_phase.store(int32_t(size_t(index) % phases.size()), std::memory_order_relaxed);
 }
 }  // namespace
@@ -2510,6 +2680,27 @@ bool SmaaFusedOn() {
 }
 float FsrSharpnessLinear() { return float(std::exp2(-REXCVAR_GET(renut_fsr_sharpness))); }
 float FsrFlat() { return float(REXCVAR_GET(renut_fsr_flat)); }
+// The user (2026-12-18): MAKO Scaler's sharpness (renut_mako_sharpness), 0 to 1, as its shader takes it (param0).
+// The user (2026-12-18): MAKO's fast form, its FP16 sum and its flat threshold (renut_diag_bench_cycle "mf:N": 0 the plain port,
+// 1 the FP32 fast form, 2 the FP32 fast form with no flat test, 3 the FP16 fast form; g_bench_mako).
+bool MakoFastOn() {
+  const int32_t b = g_bench_mako.load(std::memory_order_relaxed);
+  return b >= 0 ? b != 0 : REXCVAR_GET(renut_mako_fast);
+}
+bool MakoFp16On() {
+  const int32_t b = g_bench_mako.load(std::memory_order_relaxed);
+  return b >= 0 ? b == 3 : REXCVAR_GET(renut_mako_fp16);
+}
+float MakoFlat() {
+  if (g_bench_mako.load(std::memory_order_relaxed) == 2)
+    return 0.0f;
+  const double v = REXCVAR_GET(renut_mako_flat);
+  return v >= 0.0 && v <= 0.25 ? float(v) : 0.0f;  // (a NaN or a value the range did not hold: every pixel filtered)
+}
+float MakoSharpness() {
+  const double v = REXCVAR_GET(renut_mako_sharpness);
+  return v >= 0.0 && v <= 1.0 ? float(v) : 0.8f;  // (a NaN or a value the range did not hold: MAKO's default)
+}
 float FxaaThreshold() { return float(REXCVAR_GET(renut_fxaa_threshold)); }
 float FxaaThresholdMin() { return float(REXCVAR_GET(renut_fxaa_threshold_min)); }
 // Unset renut_aa_* keys take SMAA's answer for their mode, so the game menu's rows show the mode in use.
@@ -2531,11 +2722,13 @@ bool SmaaOn() {
 int SmaaQuality() { return REXCVAR_GET(banjo_renut_smaa_quality); }
 double SmaaThreshold() { return REXCVAR_GET(banjo_renut_smaa_threshold); }
 std::string SmaaAfterPsList() { return REXCVAR_GET(banjo_renut_smaa_after_ps); }
-int32_t CompositeMinWidth() { return REXCVAR_GET(banjo_renut_composite_min_width); }  // tekken6-nx
 float GlareScale() {  // tekken6-nx (2026-12-07): tekken_glare_scale
   // tekken6-nx (2026-12-12): read at each glare resolve (two a frame), so the game menu's row changes it at once.
   return float(REXCVAR_GET(tekken_glare_scale));
 }
+std::string CompositeAfterPsList() { return REXCVAR_GET(banjo_renut_composite_after_ps); }  // the user (2026-12-18)
+std::string UiFollowPsList() { return REXCVAR_GET(banjo_renut_ui_follow_ps); }              // the user (2026-12-18)
+int32_t CompositeMinWidth() { return REXCVAR_GET(banjo_renut_composite_min_width); }  // port 821
 std::string SmaaAlsoAfterPsList() { return REXCVAR_GET(banjo_renut_smaa_also_after_ps); }  // ssasr-nx (2026-12-01)
 int32_t SmaaCompareSeconds() { return REXCVAR_GET(banjo_renut_diag_smaa_compare_s); }
 void CountExpAdjust(int adjust) {
@@ -2610,6 +2803,37 @@ REXCVAR_DEFINE_BOOL(renut_deko3d_uam_mul_zero_wins, true, "Renut",
                     "Port 612 (uam patch 14; false: flag 536870912): the GPU's multiplies follow the Xenos' rule, 0 "
                     "times anything is 0 (FMUL.FMZ / FFMA.FMZ, no cost). false: IEEE products (another DKSH cache)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// pgr3-nx (2026-12-15, uam patch 16): the same bits with fewer instructions, in the vertex shaders that fetch their elements
+// from memory (PGR3's crowd: 305 to 234 instructions).
+REXCVAR_DEFINE_BOOL(pgr3_deko3d_uam_fetch_folds, true, "PGR3/GPU",
+                    "The words of one vertex element share their address (GlobalOffsetFold through the fetch's sums and mask), and the "
+                    "conversions choose their half and sign themselves (ConversionFold). Same bits. Off: a DKSH cache of its own")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(pgr3_deko3d_uam_schedule, true, "PGR3/GPU",
+                    "uam puts each shader's instructions in an order that keeps the GPU's units fed (PostRASchedule; the "
+                    "latencies measured on the Switch). The same instructions and results. Off: a DKSH cache of its own")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 794 (uam patch 17, pgr3-nx's): dFdy as the GPU takes it. Mesa multiplied the operand by a state uam never backs (word 0 of
+// constant buffer 0, deko3d's gl_BaseVertex, 0), so every vertical derivative was 0 (base port 519's warning). Closer to the 360's:
+// on. false (uam's second word, bit 1): as before, with a DKSH cache of its own (deko3d_shaders_f<flags>_x1.bin); SMAA's three-sample
+// edges (pgr3_gpu_smaa_quad_rows) need it on.
+REXCVAR_DEFINE_BOOL(renut_deko3d_uam_dfdy_exact, true, "Renut",
+                    "Port 794 (uam patch 17): dFdy / HLSL's ddy as the GPU takes it, the row below minus the row above. false: "
+                    "Mesa's form, always 0 on deko3d (another DKSH cache; SMAA's three-sample edges off)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// renut-ultimate (2026-12-18, the user's report of a colour output overwritten in pixel shaders above 56 registers): after
+// uam's register allocation, no register write after a colour output's final move may land on its register. With the
+// pressure passes on (banjo_deko3d_uam_pressure) such a compile is dropped and the shader compiled without them
+// (uam nv50_ir.cpp / compiler_iface.cpp). Exact: no shader that was right changes (PGR4 636, PGR3 207, Katamari 57
+// pixel shaders byte for byte). false (uam's second word, bit 4): not checked, with a DKSH cache of its own.
+REXCVAR_DEFINE_BOOL(renut_deko3d_uam_final_check, true, "Renut",
+                    "uam: a pixel shader whose colour output a later register write would overwrite (only the pressure "
+                    "passes, banjo_deko3d_uam_pressure, have made one) is compiled again without those passes. false: not "
+                    "checked (another DKSH cache)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+unsigned Deko3DUamFlags2() {
+  return (REXCVAR_GET(renut_deko3d_uam_dfdy_exact) ? 0u : 1u) | (REXCVAR_GET(renut_deko3d_uam_final_check) ? 0u : 4u);
+}
 unsigned Deko3DUamFlags() {
   // PRMT (1), offsets in the load (2), the shift distribution (4), the input interpolation cache (8), the choice
   // per pixel shader (16), value numbering (32) keeping the interpolations (128), no reconvergence around uniform
@@ -2649,6 +2873,12 @@ unsigned Deko3DUamFlags() {
   // Port 612 (uam patch 14): IEEE products only when the key is false.
   if (!REXCVAR_GET(renut_deko3d_uam_mul_zero_wins))
     flags |= 536870912u;
+  // pgr3-nx (2026-12-15, uam patch 16): the vertex fetch's two passes, on unless the key is false.
+  if (!REXCVAR_GET(pgr3_deko3d_uam_fetch_folds))
+    flags |= 1073741824u | 2147483648u;
+  // pgr3-nx (2026-12-15, uam patch 18): the instruction scheduler, on unless the key is false.
+  if (!REXCVAR_GET(pgr3_deko3d_uam_schedule))
+    flags |= 16777216u;
   return flags;
 }
 // banjo-nx (2026-10-27): the background threads' core: the system core when the process has it

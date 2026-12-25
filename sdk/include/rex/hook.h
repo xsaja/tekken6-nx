@@ -171,7 +171,7 @@ struct ImportFunction<R(Args...)> {
   R operator()(PPCContext& ctx, uint8_t* base, Args... args) const {
     auto tpl = std::make_tuple(args...);
     _translate_args_to_guest(ctx, base, tpl);
-    fn(ctx, base);
+    CallGuest(&fn, ctx, base);  // (game-code idea 267: rex/ppc/fixed_ctx.h)
     if constexpr (std::is_void_v<R>) {
       return;
     } else if constexpr (is_precise_v<R>) {
@@ -202,7 +202,7 @@ struct ImportFunction<R(Args...)> {
 
     auto tpl = std::make_tuple(args...);
     _translate_args_to_guest(ctx, base, tpl);
-    fn(ctx, base);
+    CallGuest(&fn, ctx, base);  // (game-code idea 267: rex/ppc/fixed_ctx.h)
 
     parentCtx->fpscr = ctx.fpscr;
 

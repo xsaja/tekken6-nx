@@ -659,7 +659,7 @@ void Decode(PPCContext& ctx, uint8_t* base, int type, GuestFn original) {
   const bool shadow = REXCVAR_GET(tekken_video_wmv3_shadow) && HaveWmv3();
   const bool diag = REXCVAR_GET(tekken_video_wmv3_diag);
   if (!native && !shadow && !diag) {
-    original(ctx, base);
+    rex::ppc::CallGuest(original, ctx, base);
     return;
   }
   const uint32_t obj = ctx.r3.u32;
@@ -678,7 +678,7 @@ void Decode(PPCContext& ctx, uint8_t* base, int type, GuestFn original) {
     }
   }
   const int64_t t0 = NowUs();
-  original(ctx, base);
+  rex::ppc::CallGuest(original, ctx, base);
   const int64_t t1 = NowUs();
   ++m.frames;
   ++m.n_game;

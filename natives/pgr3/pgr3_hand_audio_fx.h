@@ -317,6 +317,9 @@ inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S
   const uint32_t self = ctx.r3.u32, sp = ctx.r1.u32;
   if (!detail::Straight(self, 340u) || !detail::Straight(sp + 20u, 4u)) [[unlikely]] return false;
   const uint8_t* const obj = Raw(base, self);
+  // pgr3-nx (2026-12-15, in-run A/B 462): the generated code's rule at this function's load of byte 13 (prefetch_ahead.txt:
+  // 8239D13C ahead 327f, the filter's last state words into the second cache), which never ran where this native does.
+  if (!(::banjo::renut_gpu::g_pgr3_ks_mode & 128)) [[likely]] __builtin_prefetch(obj + 340, 0, 2);
   Frame f;
   if (!Off(base, 0x829489D3u) && obj[12] != 0) {
     if (!GetFrame(base, ctx.r4.u32, f) || obj[13] != 0 || f.nch > 6u) [[unlikely]] return false;
@@ -849,7 +852,11 @@ inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S
     float32x4_t yv = vdupq_n_f32(F(base, self + 60u + 4u * c));
     uint8_t* p4 = Raw(base, f.samples + 1024u * c);
     float32x4_t xp = vdupq_n_f32(0.0f);
+    // pgr3-nx (2026-12-15, in-run A/B 462): the generated code's rule in this loop (prefetch_ahead.txt: 8239A670 ahead
+    // 192, three lines on in the samples), which never ran where this native does: once a line.
+    const bool ahead = !(::banjo::renut_gpu::g_pgr3_ks_mode & 128);
     for (uint32_t blk = 0; blk < 64; ++blk, p4 += 16) {
+      if (ahead && (blk & 3u) == 0u) __builtin_prefetch(p4 + 192);
       const float32x4_t x = pgr3::Ld4(p4);
       float32x4_t v = vmulq_n_f32(vaddq_f32(x, vextq_f32(xp, x, 3)), bg);
       if (blk == 0) v = vsetq_lane_f32(std::fma(g, vgetq_lane_f32(x, 0), px) * b, v, 0);

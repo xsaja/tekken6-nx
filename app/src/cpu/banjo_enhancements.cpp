@@ -231,6 +231,11 @@ REXCVAR_DEFINE_BOOL(switch_profile_stacks, false, "Banjo/Enhancements",
 REXCVAR_DEFINE_INT32(switch_profile_stacks_ms, 1, "Banjo/Enhancements",
                      "Switch: the SDK sampler's interval in milliseconds (1-100; each sample pauses one game thread)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// renut-ultimate (2026-12-14, game-code batch 6): read by name by the SDK's sampler too.
+REXCVAR_DEFINE_STRING(switch_profile_stacks_thread, "", "Banjo/Enhancements",
+                      "Switch: the SDK sampler takes every sample from the threads whose name starts with this (\"Main\"); "
+                      "empty: from all in turn. A diagnostic")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // ssasr-nx (2026-11-27, loads batch M1: L30 with L28, L48, L78): read by name by the SDK's sampler too.
 REXCVAR_DEFINE_BOOL(switch_profile_addresses, false, "Banjo/Enhancements",
                     "Switch: with switch_profile_stacks, each sample at a load or store also records the address it "
@@ -323,6 +328,9 @@ void ApplyMasterSwitches() {
   g_rex_guest_fence_full = EnhancementActive(EnhancementGroup::kCpu, REXCVAR_GET(blur_guest_fences_split)) ? 0 : 1;
 #endif
   CodegenChecksInit();
+#if defined(REX_STACK_RANGE_CHECK)
+  LateFormsTell();  // RENUT_LATE_FORMS_CHECK's test builds: how many it compared, every 30 s
+#endif
   if (REXCVAR_GET(banjo_cpu_enhancements)) {
     return;
   }

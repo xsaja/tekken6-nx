@@ -77,6 +77,10 @@ Beautiful Katamari, in the base (2026-12-02, the review's checks):
   - `--shipped-only`: the lists the same way (no A/B halves, no configuration alternates, no generic tails: see the
     review notes).
   - `--res-copies`, `--res-odd-heights` and `res_copies()`: see "Resolutions" below.
+  - `--raw-inputs LIST` (repeatable; pgr3-nx, 2026-12-15, for `pgr3_gpu_raw_vertex_inputs`): constants 1430 + location and 1470 + n come from the
+    vertex layout, which the key does not hold. They are worked out from a list the current build wrote and given to every pipeline with the same
+    vertex shader, predicted ones too. A list from before the packed vertices has other layouts: use it for `--list` only.
+  - `--generic` with `--shipped-only`: the versions the game draws with while a pipeline's own is compiled. Without them each one is a wait.
   - `--dksh-dict FILE` and `--dksh-level N` (19): write a version 2 cache. `read_cache` reads both versions (frames
     unpacked: the entries are DKSH either way, so `--merge` and the append tools work unchanged); `write_cache()`.
     Needs Python 3.14 (`compression.zstd`; the base's tools already use C:\Python314).

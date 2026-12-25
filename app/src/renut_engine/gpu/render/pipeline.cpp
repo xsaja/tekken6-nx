@@ -332,6 +332,91 @@ inline bool VertexShaderWritesNoClip(const PipelineKey &key) {
 }
 
 // Any thread: reads only what device creation set up.
+#if defined(PLUME_DEKO3D)
+// pgr3-nx (2026-12-15): a vertex's elements read as raw 16-byte attributes where that is fewer fetches. Maxwell fetches two
+// vertex attributes a clock whatever their size (measured on the Switch: 1 or 2 1.28 clocks a vertex, 4 2.34, 8 4.54), and
+// PGR3's world has 7 or 8 elements in 28 bytes. The vertex shader takes each element out of the words itself
+// (tools/deko3d_glsl_opt.py pass rawvin, constants 1430 + location), with the same bits as the GPU's own fetch.
+REXCVAR_DEFINE_BOOL(pgr3_gpu_raw_vertex_inputs, true, "PGR3/GPU",
+                    "Vertices are fetched as raw 16-byte attributes, and the vertex shader unpacks their elements, where that "
+                    "makes fewer attributes (the GPU fetches two a clock, whatever their size). Same bits")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+uint32_t RawVertexFormat(plume::RenderFormat format, uint32_t &words) {  // the shader's number (dk_vin), 0: none
+  using F = plume::RenderFormat;
+  words = 1;
+  switch (format) {
+  case F::R32_FLOAT: return 1;
+  case F::R32G32_FLOAT: words = 2; return 2;
+  case F::R32G32B32_FLOAT: words = 3; return 3;
+  case F::R32G32B32A32_FLOAT: words = 4; return 4;
+  case F::R16G16_FLOAT: return 5;
+  case F::R16G16_UNORM: return 6;
+  case F::R16G16_SNORM: return 7;
+  case F::R16G16_SSCALED: return 8;
+  case F::R16G16_USCALED: return 9;
+  case F::R16G16B16A16_FLOAT: words = 2; return 10;
+  case F::R16G16B16A16_UNORM: words = 2; return 11;
+  case F::R16G16B16A16_SNORM: words = 2; return 12;
+  case F::R16G16B16A16_SSCALED: words = 2; return 13;
+  case F::R16G16B16A16_USCALED: words = 2; return 14;
+  case F::R8G8B8A8_UNORM: return 15;
+  case F::R8G8B8A8_SNORM: return 16;
+  case F::R8G8B8A8_SSCALED: return 17;
+  case F::R8G8B8A8_USCALED: return 18;
+  case F::B8G8R8A8_UNORM: return 19;
+  case F::R10G10B10A2_UNORM_VERTEX: return 20;
+  case F::R10G10B10A2_SNORM_VERTEX: return 21;
+  default: return 0;
+  }
+}
+// The constants of the raw inputs: 1430 + location for each element the shader reads, 1470 + n for each raw attribute
+// (plume_deko3d.cpp makes them after the shader's own). None where they would not be fewer.
+void AddRawVertexInputs(const PipelineKey &key, const PipelineInputs &inputs, const HostVertexLayout &layout,
+                        plume::RenderSpecConstant *spec, uint32_t &spec_count) {
+  static const bool on = REXCVAR_GET(pgr3_gpu_raw_vertex_inputs);
+  const std::vector<uint32_t> *vin = on && !(key.sasrt_words[35] & 0x2000u) ? plume::Deko3DShaderRawInputs(inputs.vertex_shader)
+                                                                            : nullptr;
+  if (!vin)
+    return;
+  struct Element {
+    uint32_t location, format, slot, word;
+  };
+  Element elements[32];
+  uint32_t count = 0, parts[kMaxVertexStreams] = {};  // a bit for each 16 bytes of a stream's vertex that is read
+  for (const plume::RenderInputElement &e : layout.input_elements) {
+    if (e.slotIndex >= kMaxVertexStreams || e.location >= 32 || count >= 32 || !layout.streams[e.slotIndex].used ||  // port 899: not the zero stream's elements
+        std::find(vin->begin(), vin->end(), uint32_t(e.location)) == vin->end())
+      continue;
+    uint32_t words = 0;
+    const uint32_t format = RawVertexFormat(e.format, words), word = e.alignedByteOffset / 4;
+    if (!format || (e.alignedByteOffset & 3u) || (word + words) * 4 > layout.streams[e.slotIndex].host_stride || word + words > 32)
+      return;
+    for (uint32_t w = word; w < word + words; ++w)
+      parts[e.slotIndex] |= 1u << (w / 4);
+    elements[count++] = {uint32_t(e.location), format, uint32_t(e.slotIndex), word};
+  }
+  uint32_t raw = 0, first[kMaxVertexStreams] = {};
+  for (uint32_t s = 0; s < kMaxVertexStreams; ++s) {
+    first[s] = raw;
+    raw += uint32_t(std::popcount(parts[s]));
+  }
+  if (raw >= count || raw > 8 || vin->size() + raw > 32)
+    return;
+  for (uint32_t i = 0; i < count; ++i) {
+    const Element &e = elements[i];
+    const uint32_t attribute = first[e.slot] + uint32_t(std::popcount(parts[e.slot] & ((1u << (e.word / 4)) - 1u)));
+    spec[spec_count++] = plume::RenderSpecConstant(1430 + e.location, 0x80000000u | e.format | (attribute * 4 + (e.word & 3u)) << 8);
+  }
+  for (uint32_t s = 0, n = 0; s < kMaxVertexStreams; ++s) {
+    for (uint32_t m = parts[s]; m; m &= m - 1, ++n) {
+      const uint32_t part = uint32_t(std::countr_zero(m));
+      const uint32_t words = std::min(4u, layout.streams[s].host_stride / 4 - part * 4);
+      spec[spec_count++] = plume::RenderSpecConstant(1470 + n, 0x80000000u | words << 16 | s << 8 | part);
+    }
+  }
+}
+#endif
+
 std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const PipelineInputs &inputs) {
   // banjo-nx (a test, banjo_renut_diag_build_delay_ms): console-slow compiles on the PC.
   if (const int delay = banjo::renut_gpu::DiagBuildDelayMs())
@@ -683,6 +768,7 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   // (key.reserved bit 2: the off half of the in-run A/B, banjo_renut_ab_target 17.)
   if (banjo::renut_gpu::SkinOnceOn() && !(key.reserved & 4u))
     spec[spec_count++] = plume::RenderSpecConstant(913, 1);
+  // pgr3-nx's motion blur (constant 1420 from sasrt_words[35] bits 8-9) is its game layer's; port 794 leaves it to pgr3-nx.
   // dishonored-nx (2026-10-31, dishonored_renut_clamp_7e3; port 106): the colour targets that are 7e3 ones with bias 0
   // (sasrt_words[7] bits 28-31, render/draw.cpp SasrtSpecWordsOf): their outputs clamped to the 7e3 range (constant 990,
   // a mask of targets, 0 by default in the GLSL; tools/deko3d_glsl_opt.py clamp7e3).
@@ -699,6 +785,9 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   if (banjo::renut_gpu::VsKillAndOn() && key.pixel_shader && !key.rectangle_list && !key.point_sprite &&
       plume::Deko3DShaderWritesVertexKill(inputs.vertex_shader))
     spec[spec_count++] = plume::RenderSpecConstant(914, 1);
+#endif
+#if defined(PLUME_DEKO3D)
+  AddRawVertexInputs(key, inputs, layout, spec, spec_count);  // pgr3-nx (2026-12-15)
 #endif
   desc.specConstants = spec_count ? spec : nullptr;
   desc.specConstantsCount = spec_count;
@@ -733,7 +822,16 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
                                    : plume::RenderInputSlotClassification::PER_VERTEX_DATA);
     }
   }
-  slots[slot_count++] = plume::RenderInputSlot(kZeroStreamSlot, 0);
+  // Port 899 (ncaa14_deko3d_zero_stream_slot): the missing-input stream's slot is the one its elements name that no used
+  // stream has (HostVertexLayout::zero_slot; from the elements, so a layout decoded from the pipeline list, which keeps
+  // no zero_slot, has it too). All of them name the same one; none: kZeroStreamSlot, as before.
+  uint32_t zero_slot = kZeroStreamSlot;
+  for (const plume::RenderInputElement &e : layout.input_elements)
+    if (e.slotIndex < kMaxVertexStreams && !layout.streams[e.slotIndex].used) {
+      zero_slot = e.slotIndex;
+      break;
+    }
+  slots[slot_count++] = plume::RenderInputSlot(zero_slot, 0);
   desc.inputSlots = slots;
   desc.inputSlotsCount = slot_count;
   desc.inputElements = layout.input_elements.data();

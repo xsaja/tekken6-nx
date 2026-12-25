@@ -11,8 +11,8 @@ the game.
 
 | Distributed | Not distributed |
 |---|---|
-| `tekken6-nx.nro`: the recompiled code, the runtime and the renderer, built with `BANJO_RENUT_RELEASE_SHADERS=ON` (no game shader inside) | The game's files, shaders, movies, audio |
-| The installer page and its release files (`manifest.json`, the shader table's variant list, `pipeline_list.bin`, `LICENSES.txt`) | `deko3d_glsl.bin` (made in the player's browser from their files) |
+| `tekken6-nx.nro`: the recompiled code, the runtime and the renderer, built with `BANJO_RENUT_RELEASE_SHADERS=ON` (no game shader inside) | The game's files, movies, audio |
+| The installer page and its release files (`manifest.json`, `LICENSES.txt`) and, since 2.1, the game's shaders compiled for the Switch (`deko3d_glsl.bin`, `deko3d_shaders.bin`, `pipeline_list.bin`, each as `.gz`) | |
 | The sources (this repository) | `app/generated`, `app/assets`, `out/` |
 
 ## Steps
@@ -134,3 +134,17 @@ The port on renut_nx_ultimate_base (port 773), PGO-optimised. Notes:
   compiles, just before the zip's first bytes (in both runs; Node rises there by about 0.6 GB). Not from the compiles,
   the workers' end or the cache's assembly (each tried alone in Edge, no rise); not traced further. The zip made in Edge
   is byte for byte the Node one.
+
+## Release 2.1.0 (in preparation, 2026-12-25)
+
+Notes: [release-notes/v2.1.0.md](release-notes/v2.1.0.md).
+
+- **The installer no longer makes the shaders.** It brings them ready made, because making them took too long on many
+  players' computers. The DKSH cache comes from the console's own cache and pipeline list after the 2.1 tests, merged with
+  the PC's list: 20,960 variants, none failed (`tools/deko3d_variant_cache.py ... --generic --merge`).
+- **Three files must match the NRO:** `deko3d_glsl.bin` from the same `tools/renut_release_shaders.py` run the NRO was
+  built with (version 1 of the file has no tag), and `deko3d_shaders.bin` with the NRO's `kCacheTag`.
+- **Update only:** a zip without the game's files, for a card that has them. In Node and in the browser's worker it took
+  3-4 s from a local server.
+- **MAKO by default** (`banjo_renut_upscale_filter = 6` in `app/katamari_switch_defaults.toml`), with SMAA as in 2.0. A
+  value in the player's `tekken6.toml` still wins.

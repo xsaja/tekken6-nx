@@ -930,3 +930,484 @@ Ports 1-43 are the first round: the universal fixes of the other ports' renderer
 - Port 771 (game-code batch 5): store checks in a straight line and four smaller ideas. Beautiful Katamari at the console's normal clocks,
   plain builds: main thread -5.4 %, draw thread -6 %, all threads -3 % CPU time; about half of it to expect in a trained release.
   `tools/console_scenes.py` compares builds over whole scenes, to a third of a per cent.
+- Ports 774-777 (from edge_of_time_nx, the Switch port of Spider-Man: Edge of Time): 774 a vertex buffer bind of deko3d's that could write
+  past the command memory (a rare GPU fault); 775 the game's sound calls and the decoder change only their own fields of a sound (changes
+  got lost before); 776 the skipped GPU waits know the images the renderer's own passes read; 777 an emptied slot's size, and the exit. All on,
+  each with a key (777's exit part has none).
+- Port 778 (game-code batch 6): the guest registers' place fixed in x27 for all game code, vector stack slots addressed directly, and no more
+  registers handed over that the last call destroyed. Beautiful Katamari's main thread -1.1 %. Host code of a port that calls the game through a
+  PPCFunc pointer has to go through `rex::ppc::CallGuest` now (a build with RENUT_FIXED_CTX_CHECK finds the ones that do not, while the game runs).
+- Port 779, the trail: the memory predictor learns a game's order by itself. The game's threads write down where they are, and a helper thread on
+  a free core fetches what came next the last time round. Beautiful Katamari's main thread -4.9 % on top of its own rules, at normal clocks.
+  A port needs its list of loads (`tools/trail_tune.py`, a recording or just the recorder's live list): docs/memory-predictor.md. A game without one
+  gets no helper. `tools/prefetch_ahead.py --retune` gave two rules of one kind at one load the same numbers: fixed.
+- Ports 780-785 (from pgr3-nx: its render-thread speed-ups, all on): 780 a kick's vertex conversions and fetch copies on another core
+  (render thread -4.8 % and -3.0 % in PGR3); 782 the draw runs follow the thread that draws (-3.3 %: they had never run there; look for "0 runs
+  of 0 draws" in your 10 s line); 783 prefetches into the L2 and no needless viewport calls (-1.7 %); 784 a framebuffer made again no longer
+  makes the render thread wait; 785 a deeper capture pool. Port 781, found while checking them: a submit could go to the GPU before its memory
+  was clean when two threads waited for the ring cleaner together. Rare, in every port since the command stage.
+  782 also closes a hole of port 650's draw runs: an item another thread pushed while a run was being opened could be overtaken by later
+  draws (1 in 240,000 under load). Both have a test that runs the program's own code with several threads.
+- Port 786 (game-code batch 7): the main thread's hottest loops. A loop that clears flags costs a third less, words read back from a vector on the
+  stack no longer wait for the cache, and vectors put together from two or three stored words do not either. `tools/prefetch_price.py` says what a
+  game's prefetches cost it on the console (Beautiful Katamari's main thread: 6.9 % of its time), and the rule search charges for them now.
+- Port 787, fans: the memory predictor's helper fetches whole objects. The game's thread writes down which object it is at, and the helper asks for the
+  listed places of the ones that come next; before, the game's own thread asked for them and stood waiting at its prefetches. Beautiful Katamari's thread
+  makes a third of the prefetches it made. `tools/trail_tune.py --fans 3` finds a game's fans.
+- Port 788 (found by pgr3-nx), **take it with port 778**: `rex::ppc::GuestToHostFunction` entered the game without its registers in x27. A game that uses
+  Direct3D's InsertCallback crashed in its first frames on the Switch; Beautiful Katamari does not use it. `tools/fixed_ctx_check.py --leave-out` passes
+  over a second program in the same executable.
+- Port 789 (found by pgr3-nx), **take it with port 778 and make the game's code again**: on the Switch a few floats came out of a vector stored long before
+  instead of the stack (PGR3's car fell through its track; 7 of Beautiful Katamari's 702 places were wrong). The check build that should have seen
+  it, RENUT_LATE_FORMS_CHECK, compared nothing on the PC: it does now, in PC and Switch builds, and says how many values it compared. A run of it made
+  before this port proves nothing about RENUT_STACK_VECTORS.
+- Port 790: the memory predictor as the console wants it. The fans of port 787 are out of Beautiful Katamari's list: they made its main thread 11.7 %
+  slower, where the model had said 2.6 % faster. With the list before them the main thread is 7 to 9 % faster than at port 773 (four runs against three, normal clocks).
+  The helper takes less of its core: two threads followed instead of three, half as many wake-ups, and its own table fetched early (18 % of a core -> 16 % timed with the first two; 14.3 % with all three). The model's price
+  of a prefetch is back to what it was before port 786: **rules searched with a base between 786 and 789 should be searched again**, and no list goes into a
+  release that the console has not timed.
+- Port 791: the predictor's helper reads smaller tables (13.2 % of a core on the console; port 790 had 14.3 %, the fans 27 %), and one rule is out of Beautiful Katamari's list: it made Ryujinx end the game in the demos
+  (the Switch steps over such a read). In a port whose rules have `list` or `via`: the console profile's line "look-aheads' reads" names a function whose guesses
+  miss by the hundred; a rule like that costs more than it brings, and no Ryujinx run gets past it.
+- Port 792 (pgr3-nx's finding): the Switch profile's shares, "CPU total" and "game fps" read high by the time its own report took (about 8 % in
+  Beautiful Katamari's demos with the stack sampler on; PGR3's race showed 52.9 "fps" against a real 20). Its intervals now run from the last read.
+  A thread's ms a frame and tools/console_scenes.py's CPU seconds were right before too. Key `switch_profile_exact_interval`.
+- Port 793: the trail judges its own asks on the console. In PGR3 it made the main thread 2.4 % slower although it learnt its order fully; every
+  five minutes the helper now times each followed thread with and without its asks, and stops a thread's trail where they do not pay ("[trail]
+  judged" in the log). Beautiful Katamari: the main thread keeps it, two smaller threads stop, all threads 3.9 % less CPU than at port 791. A
+  port whose threads are all judged off should take the trail's loads out of its list. Both prompts also say where a release's DKSH cache comes
+  from (the console's own record) and that a rebase never merges prefetch_ahead.txt.
+- Port 794 (pgr3-nx's GPU round and its other universal changes, the user: "port over all the gpu improvements and other improvements from
+  pgr3"): on the console pgr3-nx's GPU frame went from 29.77 to about 25.6 ms (-14 %) with the same pixels. On here: uam patches 16 (vertex
+  fetches), 17 (dFdy, which was always 0) and 18 (the instruction order), SMAA's edges from three samples, packed vertex formats, raw vertex
+  inputs (tools/deko3d_glsl_opt.py rawvin; tools/deko3d_variant_cache.py --raw-inputs), the pass jumpsel, a texture wait for a file read still
+  writing it, the game's own 3D height (banjo_renut_game_3d_height), vupkd3d128 type 6's exact form, the input script's test keys. Off: the
+  post hand-over (its proof knows one PGR3 shader), the view test, the cube by halves, the diagnostics, negabs (docs/off-by-default.md 26).
+  **A shader package and DKSH cache made before this port still work, without the gains: make both again** (the cache with --raw-inputs from a
+  list this build wrote). A release's GLSL package comes from its installer: the installer's pass list has to be this tool's for players to get
+  the raw inputs. Beautiful Katamari on the console: the same GPU time in its demos within 0.5 % (its frame is not what these change),
+  the same pictures.
+- Port 795: pgr3-nx's three profile tools (tools/profile_run_breakdown.py, profile_insmix.py, profile_load_chains.py), with --syms for a stripped ELF.
+- Port 796: a tiled frame's resolves (Beautiful Katamari: four 320-pixel strips, colour and depth, at 4x MSAA) no longer decompress the whole
+  multisampled depth before every strip: a resolve's clear waits until the strips after it are resolved, and strips side by side are resolved as one
+  (`renut_resolve_clears_held`, `renut_resolve_joins`, A/B 620 and 621). The same pixels. Katamari's depth resolves -21 % of their GPU time with
+  the first alone (the owner's clocks); the joins wait for their console timing.
+- Port 797: with port 796's held clears, the clears of strips side by side with the same targets, flags and values are
+  made as one clear of their union (Beautiful Katamari's four 320-pixel strips at 4x MSAA: one whole-target clear;
+  `renut_resolve_clear_joins`, A/B 622). The same pixels, but **off by default**: on the console the GPU took 0.2 ms a
+  frame more with the joins (20.68 against 20.47 ms, Katamari at 4x MSAA, 2026-12-17).
+- Port 798: measurement switches for the prefetch rules: `RENUT_PREFETCH_AB` (CMake, off) builds the rule groups of
+  app/src/cpu/hot/prefetch_ab.txt to follow the in-run A/B (targets 630-639; a normal build makes the same machine
+  code), `RENUT_PREFETCH_FAR` (on, as before; off leaves the rules' far offsets out), and `prefetch_tune.py --keep`.
+- Port 799: the memory predictor's knobs (app/src/cpu/miss_model.h, tools/miss_replay.cpp flags); their defaults are
+  the old model.
+- Port 800: Beautiful Katamari's 267 job-thread hot roots compiled at -O2 -fno-tree-pre (app/src/cpu/hot/banjo_hot_opt.inc,
+  GCC only, exact: the same floating-point rules as -O3; CMake `RENUT_HOT_OPT_ROOTS`, on). Console ABBA: main -0.75 %,
+  job pool -1.0 %, render -4.3 %, all threads -2.5 % of CPU. Measurement options, off: `RENUT_HOT_OPT` (extra options
+  for the hot units) and `RENUT_HOT_NATIVES_O3`. Its fix: the post pass's hook readers (hook_bypass_check.py,
+  direct_calls.py, leaf_dead_stores.py) skip the list, which had cost Katamari 243 localized copies on a regeneration.
+  The list is Katamari's: a port deletes it or sets `RENUT_HOT_OPT_ROOTS=OFF` (docs/porting-a-360-game-prompt.md).
+- Port 801: the prefetcher trail's entry in four instructions and no branch: every thread's trail pointer starts at a
+  shared idle ring instead of null, and every ring lies on a megabyte so the store's own post-increment wraps it
+  (CMake `RENUT_TRAIL_SHORT_WRITE`, on; off: the six instructions with the null test). A hand-over that a write under
+  way undid is made again. Katamari on the console, the same helper mode: main -1.0 %, render -2.7 % a frame.
+- Port 802: a detected jump table whose entries, after a run of targets inside the function, reach an address before
+  the function's start is rejected as a whole (the bctr dispatches through CTR) instead of sending the later selectors
+  to the default trap, and a `[[switch_tables]]` entry can name a `selector_mask` applied to the index register (a
+  table indexed by a bit field). Key `jump_table_reject_earlier_target` (codegen toml, default false: the base's rule
+  stays); `selector_mask` absent = no mask, and a mask of 0, a negative one or one wider than 32 bits is ignored with
+  a warning. From tekken6-nx 24031519, where Tekken 6's tables that end in an earlier function were cut short and its
+  bit-field tables went to the wrong case.
+- Port 803: `thread_pulse_latch_names` (comma list of guest event names, default empty = off): a PulseEvent that finds
+  nobody blocked or armed is remembered and the next blocking wait on that event returns at once; a zero-timeout poll
+  never takes it, and at most 64 pulses are kept. Needs `thread_event_pulse_exact` (port 404). From tekken6-nx
+  24031519, where Tekken 6's rain jobs pulse RainCondvar with no lock and froze at 0 fps when the pulse came before
+  the waiter was armed (that game's toml names RainCondvar).
+- Port 804: `vfs_log_throttle` (default true): a path that fails again and again is logged at its 1st, 2nd, 4th,
+  8th... failure only (ResolvePath's two 'no device' lines and NtCreateFile's failure line). Nothing the game sees
+  changes; false logs every failure as before. From tekken6-nx 24031519, whose streaming thread probes cache:\ about
+  once a second and lost up to 12 ms of that thread to the SD card log writes (its console profile).
+- Port 805: `banjo_forwarder_program_id` also takes "auto": the running process's own id is the forwarder when it lies
+  outside the 01... range of system and retail titles (or is a Sphaira forwarder of this NRO), so every player's
+  forwarder gets the four-core main.npdm without the port knowing its id. The default is unchanged, "auto" is opt-in;
+  under title takeover nothing is written, and an id of 0 or a failed svcGetInfo writes nothing (the source would have
+  written /atmosphere/contents/0000000000000000). From tekken6-nx 24031519.
+- Port 806: `input_handheld_player_one` (default false: the base's numbering stays): in handheld mode with the
+  handheld pad connected it is player 1 and the wireless controllers No1-No3 are players 2-4, so after undocking the
+  console's own Joy-Cons are no longer player 2 (a player's report). Not read when port 694's console-mode pairing
+  plan numbers the pads. From tekken6-nx 24031519.
+- Port 807: `input_lr_zr_controllers` (default true: the applet opens as before, init only): false lets the L+R+ZR
+  shortcut reach the game instead of opening the system's controller applet (a Tekken 6 player's combos opened it
+  mid-fight). Port 694's lost-controller applet request is not affected; the source's game-menu Controllers row is not
+  taken. From tekken6-nx 24031519.
+- Port 808: `xam_all_users_signed_in` (default false: off): user indices 0-3 answer as the console's one signed-in
+  profile (same name and XUID) through every XamUser call, with no guests, so a second controller no longer makes an
+  unsigned user 2. Indices 4 and up are never signed in. It replaces `xam_guest_signin`'s guests, which Peggle 2 and
+  ilomilo need, so a game's toml turns it on (Tekken 6's does). From tekken6-nx 24031519, where the game answered 'the
+  gamer profile has changed' in a loop.
+- Port 809: `xam_gamer_picture_transparent` (default false: off, it changes a game's picture): a gamer tile
+  XamUserReadGamerTile has no picture for is filled transparent black instead of opaque white; the own-picture and
+  tile-id paths are untouched. From tekken6-nx 24031519, which drew a white square beside the player's name.
+- Port 810: `xma_frame_guard` (default true): before XmaContext::Decode copies a frame, `FrameFitsCopy` checks that it
+  starts past the packet header, is at least its own 15-bit header long and ends inside the data halves and the frame
+  buffer; a frame that fails is skipped like 'no bits to copy'. Valid audio is copied exactly as before; false copies
+  as before. From mua-nx 53c8f885, whose first level crashed the PC build in memcpy after FFmpeg 'broken frame'
+  errors.
+- Port 811: `mua_xma_stop_at_buffer_change` (default false: off): an XMA decode pass stops where the read enters the
+  other input buffer and decodes the new buffer from the next kick. Off because a game that fills both buffers first
+  and kicks once would wait for its next kick (MUA's toml turns it on). From mua-nx 53c8f885, for Marvel: Ultimate
+  Alliance's sped-up music; its notes say the PC runs showed no change, so this is not proven the cause. The source's
+  other XMA switches and diagnostics are not taken.
+- Port 812: `kevent_guest_reset` (default false: off, it writes guest memory for every manual-reset event): the KEVENT
+  header's signal state is kept in step with Set, Pulse, Reset and Clear, and before a wait a 0 there while the host
+  event is still signalled resets the host event (the game's inlined KeResetEvent). The header is touched only while
+  it carries this event's stash, and a Set from another thread in between is not lost. From mua-nx 53c8f885, whose
+  stream thread re-read stale request slots into the music's XMA buffers (MUA's toml turns it on).
+- Port 813: three correctness fixes in tools/localize_native.py: a member's calls of itself count for its outside
+  callers' masks (a recursive member lost its r3 write-back), port 709's inline card mark keeps its flush and return
+  when the stores go, and shared_returns and call_joins move no write-backs onto a label that has another label right
+  above it. `LOCALIZE_MUA_FIXES=0` in the environment puts the earlier rules back (default on). Takes effect at a
+  port's next localize run. From mua-nx 53c8f885 (MUA Gold's startup crash); its REX_MUSTTAIL change is not taken,
+  port 623's untail() covers it.
+- Port 814: tools/hot_eligible_batch.py keeps the addresses of '# out: ADDR' lines off the batch, as
+  switch_hot_bulk.py does, so the batch no longer puts such a function back and trips the hot guard. No key. From
+  mua-nx 53c8f885.
+- Port 815: new tools/copy_writeback_check.py: a read-only check of the copies tools/localize_native.py writes
+  (app/generated/hot/n_*.h) that reports a changed register a caller reads after the return and was not written back,
+  using tools/reg_liveness.py. Found port 813's first bug. Run by hand after a localize run; exit status 1 when it
+  reports anything; `--root DIR` names the tree. From mua-nx 53c8f885.
+- Port 816: tools/deko3d_variant_predict.py can predict variants that differ only in the game's boolean shader
+  constants: `--bool-swaps N` (default 0) adds each known record with the N commonest whole boolean vectors, and
+  `--bool-independent` (default empty) adds every combination of a group's bits. Nothing is added without them;
+  offline tool. From mua-nx 53c8f885, where 21 of 327 records the DKSH cache lacked equalled a known record but for
+  these words.
+- Port 817: tools/pgo_profile_check.py replaces a quoted `-fprofile-prefix-path` whole (Ninja quotes it when the path
+  has a space), so the check build no longer fails in a folder like 'Tekken 6'. Tool fix, no key. From tekken6-nx
+  24031519.
+- Port 818: tools/renut_release_shaders.py `--keep` also reads a plain .txt list, one {vs|ps}_<xxh3>.bin per line
+  (Tekken 6's 964 vertex shaders its installer cannot read). Blank lines and # comments are skipped; a bad line stops
+  the run with its file and line. JSON works as before. From tekken6-nx 24031519.
+- Port 819: tools/switch_shaders.ps1 uses the interpreter in the environment variable `PY` when set (unset: the old
+  path). From mua-nx 53c8f885, whose PC has Python 3.11.
+- Port 820: `RENUT_VERTEX_INPUT_PSIZE` (a define, default 0 here): PointSize 0-2 become vertex inputs at locations
+  29-31 in the translator and the host. Needed by a vertex shader that reads PSIZE as an input (MUA's particle.igb
+  shader: it was left out of the cache and its particle draws were skipped). With another set that takes 29-31 it is a
+  compile error. Takes effect at a port's next shader-cache rebuild with the host rebuilt. From mua-nx 53c8f885, where
+  the define is 1.
+- Port 821: `banjo_renut_composite_min_width` (default 0 = any target counts, range 0-8192): the frame's final
+  composite, which SMAA, FXAA and the HUD scaling follow, must write a target at least that many guest pixels wide.
+  From tekken6-nx 24031519, whose copy shader also copies into 1024x576 targets in dialog screens, so SMAA ran on the
+  wrong draw (its toml sets 1280).
+- Port 823: `renut_cube_twin` (default false: off) and `renut_cube_twin_max` (64, range 1-1024): a 2D texture a shader
+  samples as a cube gets a cube made of it, its image on all six faces, instead of the null cube. Needs a shader
+  package made with the translator's cube flags (shaderFlags bits 4 and up; old packages are valid and unchanged).
+  Twins are refused for stacked, render-target, GPU-written or non-2D textures. From tekken6-nx 24031519 (Tekken 6's
+  Azazel crystal body). Fix 5702a3606: the two keys were defined inside a namespace while draw.cpp declares them at
+  file scope, which failed the Switch link; they moved to file scope and the Switch build linked.
+- Port 825: `RENUT_HOT_LD_BY_NAME` (CMake option, default ON): when the build folder's path has a space,
+  app/CMakeLists.txt gives switch-hot.ld to the linker by name in switch.specs instead of a full path that was split
+  at the space. A path without a space is never changed; OFF writes the full path as before. From tekken6-nx 24031519.
+- Port 830: On the Switch the system keyboard (swkbd) took the console down (fatal in hid, 0x10801, kernel
+  LimitReached) when the System memory pool had too little free (pes13-nx: failed at 3.2 and 3.375 MB, worked from 3.6
+  MB). The keyboard request now asks the System pool's free bytes first and opens the game's ImGui keyboard below the
+  limit; that keyboard is now an on-screen grid the controller or touch drives (D-pad or left stick move, A types, B
+  erases, X space, Y changes layer, + accepts, - cancels). Keys `switch_software_keyboard_min_system_free` (3800000; 0
+  = always the system keyboard, as before) and `switch_pad_keyboard` (true; false = ImGui's text box, as before). An
+  unreadable pool counts as enough. No picture changes. From pes13-nx f44d36ae (GPL-3.0); its pool/preflight log files
+  and the SaltyNX interplay are left out. Test tools/tests/keyboard_rules_test.cpp passes; compile-checked only.
+- Port 831: `switch_saltynx = false` in the settings file next to the NRO turns the SaltyNX overlay blocks (NX-FPS,
+  ReverseNX) and the raising of the process session cap off from the start (pes13-nx found them part of a fatal in hid
+  when the system keyboard opened). The key is read straight from the file at start, so a restart is needed. Default
+  true = the old behaviour; a missing, unreadable or over-long file leaves it on. From pes13-nx f44d36ae (GPL-3.0).
+  Test tools/tests/saltynx_key_test.cpp passes; compile-checked only.
+- Port 832: Without hbloader (an emulator running the NRO) the guest window's views were mapped with the
+  current-process pseudo-handle, which Eden refuses (0xE401 on every svcMapProcessMemory). The pseudo-handle is now
+  copied over IPC to ourselves (a session pair and a helper thread) to get a real handle, once, from RexGmInit. Build
+  define `REX_GM_SELF_HANDLE`, 0 by default; not tested on Ryujinx or a console, which run as before. Any failure
+  keeps the pseudo-handle and the helper's wait times out after 2 s. From pes13-nx f44d36ae (GPL-3.0). Test
+  tools/tests/self_handle_test.py passes; compile-checked with the key 0 and 1.
+- Port 833: tools/localize_native.py reads the final tree's store-card runs as the code they wrap: the
+  `REX_CARD_FLUSH_G(); <statement>` wraps and mark lines no longer hide a function's returns and calls from the index
+  (INDEX_FORMAT 15, so a cached index is made again once). Environment key `RENUT_LOCALIZE_CARD_RUNS`, 1 by default (0
+  = the lines as they are before the port). A wrap that cannot be read is left as it is. From pes13-nx f44d36ae
+  (GPL-3.0). Test tools/tests/localize_card_runs_test.py passes, with the other localize_* and card tests.
+- Port 834: Float constant groups a game writes with no dirty mark are compared at each capture with the last
+  capture's and marked by the delta chain when they changed (PES 2013 writes the vertex shader's c0-c3 unmarked, so
+  its 2D draws took another pass's values). Keys `pes13_renut_unmarked_vs_groups` and `pes13_renut_unmarked_ps_groups`
+  (hex masks, bit 63 - group), default "0" = off; a game's toml turns them on after renut_delta_layout_guard (port
+  391) trips. A malformed mask turns the feature off. From pes13-nx f44d36ae (GPL-3.0); its 21076 layout constants are
+  left out. Test tools/tests/unmarked_groups_test.cpp passes; compile-checked only.
+- Port 835: OFF by default. Key `pes13_offscreen_scale`: with it on, a render target that is not 16:9 within 1/16 or
+  is under 640x360 takes the shadow maps' scale (only when the shadow maps do not follow the resolution), so PES
+  2013's shadow pass and crowd atlases no longer mix 1x and 1.5x sources (docked 1080: no player shadows, empty
+  crowd). It changes the scale of targets a game draws, so a game's toml turns it on; switching it remakes the
+  targets. From pes13-nx f44d36ae (GPL-3.0). Test tools/tests/offscreen_scale_rule_test.cpp passes; compile-checked
+  only.
+- Port 836: tools/renut_shader_dump.py gets `--scan <file> ...` (with `--scan-max-mb`, 1024): shader containers packed
+  at any byte in a game's data archives (PES 2013's dt04.img) are found and written as {vs,ps}_<xxh3_64>.bin beside
+  the others. Nothing changes without the option. Missing or oversized files are skipped. From pes13-nx f44d36ae
+  (GPL-3.0). Test tools/tests/shader_dump_scan_test.py passes.
+- Port 837: Build tools off Windows: tools/zxcb_pack.cpp gets a plain POSIX main (the Windows wmain is kept), `--dxc`
+  of tools/deko3d_host_shader.py takes a command (`wine dxc.exe`), and tools/deko3d_shader_package.py reads the zstd
+  program from the environment variable `ZSTD` (unset = as before). Windows builds are unchanged. From pes13-nx
+  f44d36ae and chaves-kart-nx ba1399a (both GPL-3.0). Test tools/tests/tool_portability_test.py passes, as does
+  peer_round_1212_test.py; the POSIX branch is compile-checked only.
+- Port 838: the trail's judge keeps a thread's trail only for a 1.5 % gain (`memory_trail_judge_gain` 15, was 5). At
+  0.5 % it kept Katamari's job thread F8000078 on noise (-1.1 to 0 % in six runs), and that thread's asks made the job
+  pool 2.5 % slower in the runs where it was kept (8.10 against 7.90 ms a frame); with 838, 7.78 ms in two runs.
+- Port 839: `memory_trail_choose_by_gain` (on): the trail's helper follows the threads its asks are worth most to, CPU
+  share times the judge's last measured saving (unjudged threads count 3 %). Console: main -0.9 %, job pool -2.0 % a
+  frame.
+- Port 860: The three inline asm blocks of the quiet store cards (REX_QUIET_CARDS) now list x16 as clobbered next to
+  x17: in a large NRO the generated functions can be more than 128 MB from RexQuietCardMark, and the linker's veneer
+  builds its target in x16, so a value the compiler kept there was read back as the veneer's address (watchdogs-nx
+  found it on a 190 MB .text). No key. From watchdogs-nx 30c3e787 (GPL-3.0). Test
+  tools/tests/quiet_card_clobber_test.py fails 3 of 3 blocks before the port, 0 after. Built
+  with the push to port 901 and run in Ryujinx (Katamari, no errors).
+- Port 861: tools/deko3d_glsl_opt.py: pass_fetchconv's raw-read fold checked its uses with a '^' pattern that never
+  matched after a variable's name, so it folded only reads nobody used; the anchors are gone. The fold is exact and
+  now acts on shaders with the unmasked `>> 16u` / `>> 13u` form, **so those shaders' text and DKSH keys change:
+  rebuild the cache once after the next sync**. Environment key `RENUT_GLSL_FETCHCONV_RAW` at package time, on (=0:
+  the old answer). Reads used whole or by `& 255u` stay unfolded. From watchdogs-nx 6382280f (GPL-3.0). Test
+  tools/tests/fetchconv_raw_fold_test.py passes, with four unchanged tests; no uam compile of a changed real shader
+  was checked.
+- Port 862: New GLSL pass `pwl_exact` in tools/deko3d_glsl_opt.py: the Xenos PWL gamma decode and encode blocks
+  (compares and selects) become branchless max / min of fma lines, bit-exact. Checked with numpy over every float32 of
+  [0, 1] (1,065,353,217 inputs, 0 differ for decode and encode). Environment key `RENUT_GLSL_PWL_EXACT` at package
+  time, on (=0: shader text as before); **shaders with the block change text, so rebuild the DKSH cache after the next
+  sync**. A block is replaced only when its temporaries occur nowhere else. From watchdogs-nx 3c02292f (GPL-3.0). Test
+  tools/tests/pwl_exact_check.py passes; not run on a console or uam.
+- Port 863: The readable memo of the vertex fills (port 260) is kept under the heap's and the 16 MiB chunk's
+  page-access generation instead of the whole process's, so a game that frees or decommits memory every few frames no
+  longer loses every kept answer each time. Each heap has its own counter and one per 16 MiB; the process-wide counter
+  is raised as before. Key `renut_readable_memo_chunks` (cvar, on, read once at start; false = the old counter). From
+  watchdogs-nx (2026-12-05, Wave 26/27). Test tools/tests/access_gen_rule_test.cpp: 1,877,471 random operation and
+  query pairs, 0 failures; built with the push to port 901, run in Ryujinx and on the
+  console with Katamari (no errors; not timed on its own).
+- Port 890: the shader translator writes getGradients' destination (ncaa14-nx 14df6486). It used to return early for that
+  fetch, so the destination kept whatever the register held; NCAA Football 14's jersey numbers faded wrongly (faint). Now a
+  pixel shader gets (ddx_coarse(s.x), ddy_coarse(s.x), ddx_coarse(s.y), ddy_coarse(s.y)) and a vertex shader zeros, as the
+  SDK's own translators do. On by default; `RENUT_RECOMP_GRADIENTS=0` in the translator's environment leaves it out. **A
+  shader package made before this port keeps the old text: make it again** (the DKSH cache re-keys). Katamari's package and
+  cache were made again after it.
+- Port 891: a negative D-form displacement wraps at 32 bits on the Switch (ncaa14-nx cce4e0bf). REX_ADDR_D (base + zext(reg)
+  + disp) now computes base + (u32)(reg + disp) for a negative displacement, as the 360 and the Windows / Mac branch do; a
+  positive one keeps the split form. NCAA Football 14's sub_8247E128 reads -4(r9) with r9 near 0, which faulted below the
+  guest window. Costs one 32-bit add per access with a negative displacement (measured on one guest function built with
+  devkitA64: 62 instructions with the old split form, 63 with this). On by default; a port's compile definition
+  `REX_NEG_DISP_SPLIT` brings back the split form. Takes effect at a port's next code generation. Goes with port 892.
+- Port 892: the 0xE0000000 view's last page wraps to physical page 0 on the Switch (ncaa14-nx cce4e0bf). The view starts 4 KB
+  into the file, so its last page had no backing and faulted; it is now mapped in two parts, the overhang from the start of
+  physical memory, as on the 360 and the PC. Key `memory_physical_view_wrap` (default true); false maps it flat as before. A
+  failed overhang mapping is logged and the view stays as before.
+- Port 893: a fiber switch with no current fiber is refused, and Destroy clears only its own pointer (ncaa14-nx da7506b7,
+  from upstream rexglue-sdk 3dcc18b). In the POSIX fiber backend (Linux and macOS hosts only; the Switch build and Windows
+  use other fiber code) SwitchTo from a thread with no fiber context logs and returns instead of faulting, and Destroy
+  clears the thread-local current-fiber pointer only when it points at the destroyed fiber. Key `fiber_guard_no_context`
+  (default true).
+- Port 894: a write that grows a host file updates its entry's size (ncaa14-nx da7506b7, from upstream rexglue-sdk 3dcc18b).
+  Directory listings and size queries gave the size from when the entry was made, so a save the game had just grown looked
+  short. A write that ends past the cached size now refreshes it (a rewrite in place costs nothing extra). Key
+  `host_file_size_update_on_write` (default true).
+- Port 895: OpenFile looks its path up in canonical form, so "dir\." opens dir (ncaa14-nx da7506b7, from upstream
+  rexglue-sdk 3dcc18b). It used to look for a child called "." and answered STATUS_NO_SUCH_FILE; NT resolves "." and ".."
+  first. Key `vfs_open_canonical_path` (default true); false uses the path as given.
+- Port 896: XamCreateEnumeratorHandle makes an empty enumerator, and XMPCreateTitlePlaylistEnumerator answers (ncaa14-nx
+  da7506b7, from upstream rexglue-sdk 3dcc18b). The call was a stub that always refused with INVALID_PARAMETER; it now returns
+  a handle whose XamEnumerate answers NO_MORE_FILES (a console with nothing to list), and XMP message 0x00070025 answers
+  success. For NCAA Football 14's custom-soundtrack playlist. Keys `xam_create_enumerator_empty` and
+  `xmp_create_title_playlist_enumerator` (both default true). **A game that got 87 from this call before (PGR4's marketplace
+  or DLC check) now gets a valid empty enumerator and takes NO_MORE_FILES as "no items"; this was not run on a console.**
+- Port 897: StfsCreateDevice mounts the utility (cache) partition on a host folder (ncaa14-nx da7506b7, from upstream
+  rexglue-sdk 3dcc18b). The stub only returned success, so a title that links cache: to the partition found no device. It
+  now mounts \Device\cache<N> on a writable folder under the user data root (at most 8 mounts); any failure is logged and
+  answered with success, as the stub did. Key `stfs_create_device_utility` (default true).
+- Port 898: NtReadFile tells the completion ports after it writes the I/O status block, as NT does (ncaa14-nx d8487015).
+  XFile::Read used to notify the file's ports and signal the file first, so a waiting thread could see the status block
+  still at STATUS_PENDING (NCAA Football 14's white helmet shells, texture reads whose waiter saw nothing read). The
+  notification is now XFile::CompleteIo, called after the status block and the event. Key `ncaa14_io_complete_after_iosb`
+  (default true); false notifies inside the read as before.
+- Port 899: on deko3d the missing-input stream sits on a free vertex buffer 0-15, not slot 16 (ncaa14-nx, finding 23).
+  deko3d has vertex buffers 0-15 only, so the zero stream of `keflings_renut_missing_input_w1` on slot 16 never reached the
+  shaders and the inputs read (0, 0, 0, 0); NCAA Football 14's facemasks, skinned by blend weights their declaration lacks,
+  collapsed. The stream now takes the highest vertex buffer the layout leaves free (slot 16 if all sixteen are used). Key
+  `ncaa14_deko3d_zero_stream_slot` (default true); other backends are not changed. Not run on a console. Pipeline lists and
+  shader packages made before keep slot 16 for such elements and are rebuilt for them as pipelines are met again.
+- Port 900: tools/ssasr_native_gen.py's raw-copy rule knows every element view of a vector register (ncaa14-nx). An lvx / stvx
+  pair copied as raw bytes ignored writes through the s8, s16, s32, u64, s64 and f64 views and some store forms (a vpkd3d128
+  float16 pack, a vctsxs), so the stvx stored the loaded bytes (NCAA Football 14: 46 such spans in 38 of 4,436 bulk copies).
+  The rule now knows all views; a longer write list can only shorten a raw span. On by default; the environment variable
+  `SSASR_NATIVE_VEC_VIEWS=0` gives the old rule. Takes effect when post_codegen.py regenerates a port's ssasr natives (the
+  base's list is empty by default).
+- Port 901: a Switch build without NVK links libz only when the portlib has it (ncaa14-nx, finding 13). With
+  `REXGLUE_SWITCH_NVK=OFF` the rex::nvk interface library and plume's no-NVK branch linked z unconditionally, which stopped
+  a devkitPro without switch-zlib at "cannot find -lz"; ncaa14-nx found nothing in that link needs it. Both now test for
+  portlibs/switch/lib/libz.a, as the base does for zstd (port 194). No key; build tooling only.
+- Port 902: LSFG frame generation's GPU work a third smaller, the same output (the user, 2026-12-17: "work on reducing
+  the GPU usage of LSFG"). The chain's 100 compute dispatches go in waves by what they read and write, 41 waits a
+  generated frame instead of 84 (`renut_lsfg_waves`, A/B 640). Where the generator works at the display's size
+  (handheld) its last pass writes the generated frame straight into the image the present thread shows
+  (`renut_lsfg_direct_out`, 641), the present thread shows the real frame from the generator's history image
+  (`renut_lsfg_real_from_history`, 642) and Renut draws its picture straight into that history image
+  (`renut_lsfg_draw_into_history`, 650); docked, the present thread's blit scales the generated frame straight into the
+  swap image (`renut_lsfg_scale_at_present`, 649). Beautiful Katamari handheld on the console: 7.39 -> 5.13 ms of GPU a
+  real frame (-31 %; waves -0.62, direct out -0.40, real from history about -0.68, drawn into history -0.43), the same
+  pacing; `renut_lsfg_check` byte checks on the console (30) and in Ryujinx (181, handheld and docked) found no
+  difference. Docked is not timed. Six smaller cuts measured nothing and were left out at the user's word (A/B 643-648
+  unused).
+- Port 903: LSFG's docked copies cut, the same output (the user: "Docked pair", then "just run it in handheld its
+  fine"). Docked (the generator below the display's size), Renut draws its picture by turns into one of two images of
+  the swap images' format and the present thread shows the real frame from there, so the display-sized copy on the
+  game's queue is not made (`renut_lsfg_draw_into_slot`, A/B 652); same-format, same-size copies go through the 2D
+  engine's unfiltered blit, not the copy engine (`renut_lsfg_blit_copies`, A/B 653). Both on; handheld's forms are
+  unchanged. Console, Beautiful Katamari on the handheld screen through the docked code path at 720p
+  (`renut_lsfg_max_height` 540): all of LSFG 4.70 -> 4.01 ms of GPU a real frame (-15 %; 652 -0.43, 653 -0.12), the
+  same pacing; byte checks on the console (17) and in Ryujinx (docked 1080p 32, handheld 58), none different. A
+  docked console at 1080p is not timed. A/B 651 stays unused (a swap-image form libnx cannot do).
+- Port 904: a positive D-form displacement's address is made as base + r once, a pointer an empty asm hands back
+  unchanged, plus d (the user: "891 ... adding a cost, try and optimise this so the cost is less"). GCC no longer folds
+  d into the index, so every access off one register shares the one add and carries d as its immediate; the same
+  address as before, and port 891's 32-bit wrap for a negative d stays. Switch template only; it takes effect at a
+  port's next code generation. A guest body built with devkitA64: the old split form 62 instructions, 891's 63, 891's
+  with this 62. Console (Beautiful Katamari, ABBA against 891's form, four runs): main -1.2 %, job pool -0.8 %, render
+  +1.5 %, all threads the same. `REX_ADDR_SHARED_OFF` (compile definition) gives 891's form.
+- Port 905: LSFG's menu rows for its flow scale and the generated frame's size, handheld and TV apart (the user: "Give
+  an option in the in-game menu to edit the LFSG flow scale, and the resolution of the generated frame for both
+  handheld and docked invidually spereately"). "LSFG motion detail" sets `renut_lsfg_flow` (Full 1 / Half 2 / Quarter
+  4); "LSFG frame size (handheld)" and "LSFG frame size (TV)" set the new `renut_lsfg_height_handheld` and
+  `renut_lsfg_height_docked` (640x360 / 960x540 / 1280x720, and 1920x1080 on the TV; 0, the default, follows
+  `renut_lsfg_max_height`, so nothing changes until a player picks a value). Taken when the menu closes, no restart.
+  Console: the rows set through the pad, the generator made anew at 960x540 flow 1/2, the values saved and loaded
+  again; Ryujinx byte checks at every size and flow, handheld and docked, none different. Menu text in twelve
+  languages, not proof-read by native speakers.
+- Port 906: game-code batch 8's 27 universal codegen edits as one post-codegen step, `tools/codegen_batch8.py` (the last step that touches
+  `app/generated`, after `fixed_ctx.py`; the user: "put them in the base"). Ideas 275 and up were written as text edits of the finished tree and
+  screened by the predictor; the 27 kept (stack accesses with a negative displacement off the shared base add, displacement-0 accesses in the plain form,
+  loads made of just-stored bytes, store cards at the base page and merged across exits, two stores as one, `fmadds` by float compares, constant shuffles,
+  blends, unaligned vector loads, no clamp after the generator's own shift masks, the indirect-call site words and `RexCallTarget`, trail visits in one asm,
+  and the branch hints of idea 449, 451, 454 and 456) ran on the console as one build against the same tree without them (Beautiful Katamari): main
+  thread -1.4 %, job pool -1.5 %, render thread -2.0 %. Switches: `RENUT_CODEGEN_BATCH8=0` (none), `RENUT_CODEGEN_BATCH8=i310,...` (only these),
+  `RENUT_CODEGEN_BATCH8_OFF=i412,...` (these off); with an edit off the output is what the other 26 give. Run on the console-tested tree the tool's
+  output is byte for byte what the 27 scripts made of it (3,195 files; `tools/tests/codegen_batch8_test.py`). No source file is edited. A second run on
+  the tool's own output changes nothing. `docs/game-code-ideas.md`, "Batch 8".
+- Port 907: Project Gotham Racing 4's SDK library natives on Beautiful Katamari, ported by `tools/port_natives.py` (the user: "put pgr4s new library natives in
+  katamari"). The tool maps two games' addresses through function pairs that are the same instructions apart from addresses and ports each native with every address
+  replaced; it refuses a native whose address does not map, whose function's call closure differs between the games (45: an older XDK callee) or whose function saves
+  registers below r1 the native does not write (28). 108 ported (C runtime 19, XGraphics 4, XAudio2 / XMA 85), with their hand.txt and localized.txt lines.
+  `tools/localize_native.py`: a copy header's `Calls_` structs are declared before any of them (a struct named one written after it). PC guard: 52 natives
+  compared 1.76 M times, no difference. Console A/B 661, three runs: all threads about -0.93 ms a frame (-4.4 %), main about -3.5 % (-0.7, -5.1, -4.6 %). Switches: CMake
+  `RENUT_KATAMARI_SDK_NATIVES`, toml `katamari_sdk_natives_off` (a bit a group). The natives library has their rows under Beautiful Katamari.
+- Port 908: the run-ahead helper (the redesign table's T14), ON (the user: "I want t14 on by default"): a game's `run` prefetch rules post where their loop is into a ring
+  of the thread's own and a helper on core 3 asks for the entries ahead (`rex/runahead.h`, `sdk/src/core/runahead.cpp`, `tools/prefetch_ahead.py`
+  kind `run`); CMake `RENUT_RUNAHEAD`, toml `memory_runahead`. Made cheap on the console: 22.4 % -> 3.4 % of core 3 (a 50-microsecond period,
+  incremental asks, 12 entries further ahead, rules whose entries are no pointers dropped by the helper itself). Beautiful Katamari's 39
+  rules. In-run A/B 660: the whole of T14 (posts and asks) main -2.6 %, the asks alone about -2.4 %; built apart it moved the layout (+0.45 %).
+  `docs/memory-predictor.md`, "The run-ahead helper".
+- Port 909: the redesign table's T4, OFF: Beautiful Katamari's hand natives can move 16 bytes at a time through a NEON q register
+  instead of an inline memcpy (app/src/cpu/hot/banjo_hand_natives.h: detail::B16T<bool>, WithB16; CMake RENUT_HAND_B16_NEON). Off:
+  the console did not show it faster (two plain builds +2.5 % and +1.4 % on main, the layout moved; the in-run A/B 662 with CMake
+  RENUT_HAND_B16_AB -5.4 % and +0.7 % in two runs of light scenes). Also `tools/runahead_rules.py` (+ `tools/guest_shape.py`): a game's
+  T14 `run` rules from the shape of its code, ranked by tools/miss_left.py's waits; the porting and rebasing prompts make them (and the
+  prefetch rules) with the predictor.
+- Port 906, a fix (pgr3-nx's report, 2026-12-18): idea 310 wrote REX_R1 into the copies but defined it only in the pch's Switch branch,
+  so every PC build of a regenerated tree stopped at "use of undeclared identifier 'REX_R1'"; the PC / Mac branch now defines it as the
+  plain u32 (the same address; the Switch's code unchanged). tools/tests/codegen_batch8_test.py: test_i310_pc_branch; the equivalence
+  check leaves that one line out.
+- Port 906, a second fix (pgr3-nx's report, 2026-12-18; a wrong result): idea 359 rewrote two interleaved vec3 loads into nested scopes
+  of the same names, so the outer one's REX_VEC3_LOAD read the inner one's address (pgr3-nx's guarded PC run: sub_821F1FB0's copy
+  wrote another float; PGR3 10 copies, PGR4 12; Beautiful Katamari 28 of its 98 rewrites, in 13 files, the console-tested build
+  included). A stretch that overlaps one rewritten already, or holds a rewrite of an earlier run, stays as it was: 70 rewrites, none
+  nested, a second run writes nothing. Tests: test_i359_interleaved_not_nested (fails on the old tool); the equivalence check lets only
+  the scripts' nested files differ and finds no nest in the tool's.
+- Ports 910-921: The Evil Within's (github.com/BanhMi93P/evil_within-nx dbd9f88a, GPL-3.0) general fixes, audited and hardened
+  (the user, 2026-12-18: "port audit and harden from these 3"). On: an OpenFile miss under a writable folder asks the host once
+  more (911, the save header made behind the cache), the vertex fetch's lead taken only where readable (913, a whole buffer was
+  zeroed), shader loop counts and starts as unsigned bytes (915, as Xenos), setGradientsH / V and register-gradient fetches
+  (916; narrowed at the merge to computed-LOD fetches and declared only where used), the generator's kept file times counting
+  the included tomls (917). Build settings with the old values: RENUT_FAST_PIPELINES (914), switch_shaders.ps1 -PcBuild (918),
+  LIBNX_ROOT (919). Off: the audio threads on the system core (910), XamContentResolve (912), dirty block-rows for compressed
+  and mipped textures (920), 5:6:5 textures as the Xenos expands them (921). 915 and 916 change shader text: rebuild a game's
+  shader package and DKSH cache after the sync. ultimate-fixes.md rows 910-921.
+- Ports 930-944: MUA2-nx's (github.com/FurryLilManChild/MUA2-nx 0.5.0 d16a208d, GPL-3.0) general fixes, audited and hardened. The
+  horizon waits file gets ports 727 and 674's rules (930, 931) and an optional semaphore spin (932, off); an output gain with a
+  soft limit (933, 1.0 = none), a second game-menu button set (934, empty), the quit-to-main-menu crash fixed (935: the host
+  threads paused and the code blocks' swap undone before hbloader takes the NRO back; on, not console-tested here), the build
+  stamp from the last code commit (936), a colour resolve read as a 3D LUT written back to guest memory (937, on), 16-bit
+  fixed-point targets as FP32 or SNORM (938, 939: off here, on in MUA2's toml), sub-1x variants for the DKSH cache tool (940),
+  and four tools (941 member write-backs, 942 the blank-frames dump, off; 943 PNG statistics; 944 RenderDoc textures). Its GPU
+  boost, sys-clk and CPU boost left out (no clock changes from peer ports). MUA-nx 0.9 (af589619) brought nothing general (its
+  camera, heap lock and update zip are MUA's). ultimate-fixes.md rows 930-944.
+- Port 945: MAKO Scaler as banjo_renut_upscale_filter 6 (the game menu's Upscaling row), in three forms on by default (FP16, fast,
+  plain, each falling back to the next) with renut_mako_sharpness and the flat test renut_mako_flat (not exact, on at the user's
+  word). Port 946: uam patch 19, TEXS.F16 and TLDS.F16 (packed halves straight from samples and texel loads; every other host
+  shader byte-identical). Port 947: Beautiful Katamari's SMAA, FXAA and upscale hooked (banjo_renut_composite_after_ps,
+  banjo_renut_ui_follow_ps, its built-in settings). ultimate-fixes.md rows 945-947.
+- Port 948: MAKO's sharpness in the game menu (a row under Upscaling, 0.0-1.0 in tenths, live, 12 languages). MAKO on the console
+  (540p to 720p handheld, ms a pass): FP16 1.50, fast 1.84, plain 2.33 against FSR 1 Full 2.31 and FSR 1 Lite 1.67.
+- Port 949: uam checks a pixel shader's colour outputs after register allocation (renut_deko3d_uam_final_check, on): a
+  register write after a colour output's final move that lands on its register (the user's report: shaders above 56
+  registers, GlobalSink and PressureHoist) fails that compile while the pressure passes are on, and the shader is
+  compiled again without them. No shader that was right changes (PGR4, PGR3, Katamari: 900 pixel shaders byte for
+  byte); with the passes' guards taken away it brings back all 42 broken ones. tools/tests/uam_final_check_test.py.
+- Port 950: Katamari's draw thread, its host code: 35 small exact changes (in-run A/B 700-719 and round 3, 735-749),
+  each with its key (on): binding answers kept, refcount and header lines asked for ahead, relaxed refcount pairs, switches
+  from lines a draw reads anyway, grouped setter compares, the kernel fast paths' table on one line. Console, standing still
+  in the hub: round 3 -2.75 % of the draw thread, 700-719 -0.74 % (render thread unchanged). Rounds 2 and 4 left out
+  (slower / flat as a whole; being split). Group A/B targets 695, 697, 699 (gpu/host30_ab.h).
+- Ports 951-958 (hydro-thunder-nx 92606f50, 2026-12-16; its base was ours at port 795, so one commit to audit): the automatic front
+  buffer made when a game asks for one (951, renut_auto_front_buffer, on: such a game showed nothing), standalone RCAS at the
+  scan-out (952, renut_rcas, off), repeated 256-frame PCM blocks soft-muted when the guest's mixer hands the output its last 1024
+  frames again and a Switch audio buffer log (953, audio_switch_mute_repeats and audio_switch_buffer_log, off), pacing diagnostics:
+  the display's image gaps, a pacing-only report, the made sampler's AF (954; banjo_display_sync_image_gaps on, the rest off or
+  logging), the profile / startup-trace / hook-argument tools (955), spirv-cross and uam without .exe on a Linux host (956), the cadence
+  hold at the queue for the third refresh at 30 fps (957, street12_present_after_submit, off) and the whole-buffers line's
+  stream-overlap count (958). Everything else in the commit is Hydro Thunder's own (XDK 2.0.11164 offsets and hooks, its profile lists,
+  its NEON kernels). ultimate-fixes.md rows 951-958 and "hydro-thunder-nx, left out".
+- Port 959: Katamari's draw thread, rounds 2 and 4 split in the hub (eight groups, in-run A/B 680-687): kept 682 (724, 726,
+  728, 730, 732, 733; -0.5 %) and 685 (753, 758; -0.2 %); left out the 22 others (prefetch hints and switches that came out
+  slower or flat) and three refills (the critical section note once a thread, Take in batches, plain clear / resolve items:
+  no gain). With port 950 about -4 % of the draw thread standing still in the hub.
+- Ports 985-987, from Space Marine's pull request (BanhMi93P), reworked: the fast pipeline table in .bss (2.39 MB less NRO
+  for Katamari); a wider generic shader variant, so a variant missing from the cache compiles in the background instead of
+  stopping the frame (renut_deko3d_generic_drops_wide; the cache tool makes the same variants, and an older cache's are used
+  first); REX_LOAD_UNALIGNED when tools/vec_unaligned_loads.py did not define it. Their study is
+  docs/ultimate-performance-spacemarine-study.md.
+- Port 984: the device AddRef hook counts where d3d.h says (it was a fixed 0x3C): a port with another device head
+  can no longer have AddRef and Release disagree (Table Tennis's character-select crash).
+- Port 978: a fix for a PC hang at a loading screen (Ridge Racer 6, about one run in four): suspend counts on Windows read
+  as signed, so a thread resumed while it ran is not left asleep (kernel_suspend_counts_signed).
+- Port 979: tools that work for games whose functions keep their names, three base tests fixed, the hot function list
+  without the 47 functions that are machine copies now, notes on natives and on tiled games' shader caches.
+- Port 980: port_natives.py ports natives between any two games (kernel imports, names, the source's macros).
+- Port 981: the Switch shader package builds on any machine (the .incbin path relative to app/).
+- Port 982: banjo_cpu_native_off_ranges: machine copies off by address range, one key for an emulator test.
+- Port 983: run_ryujinx.ps1 refuses a test toml whose keys sit inside an input table, and turns the prefetch self-test off.
+- Port 977: game-code idea 6 is on by default again, with port 976's fixed tool (SSASR_CALL_RELOADS=0 turns it off).
+  Katamari's code is as it was before port 975.
+- Port 976: idea 6's tool (call_reloads.py) sees every call: named functions get write summaries, and a call of an
+  unknown name or a hooked named function may write anything. Katamari's output is unchanged; Nuts & Bolts' wrong
+  strtol forwards are gone. Idea 6 stays off until a game's PC self-check shows 0 differences.
+- Port 975: game-code idea 6 (tools/call_reloads.py, the reloads after calls) is off by default again
+  (SSASR_CALL_RELOADS=1 runs it). It cannot see calls of named generated functions, and gave wrong code in
+  Banjo-Kazooie: Nuts & Bolts (4,650 wrong forwards at start-up). Katamari's forwards were right, and go at its
+  next code generation.
+- Port 974: the machine copies' raw rule ends a vector register's raw pair at a macro that writes the register by name
+  (REX_STACK_FWD4, the reload from the frame). Before, a register changed in the frame and reloaded was stored as its
+  first bytes: Ridge Racer 6's attract race drew no world on the Switch. `RENUT_RAW_MACRO_WRITES` (on). Copies made
+  with the old rule need making afresh; Katamari's are unchanged.
+- Port 960: the Switch exception handler commits guest physical memory on its first touch inside the guest window
+  too (switch_commit_on_first_touch, on). Before, RexGmQueryProtect's 'found, no access' answer for an uncommitted page
+  kept the commit step from running there, and the first touch was fatal on the console (Table Tennis's finding: it
+  ended 4 s in; with the fix it played 540 s matches).
+- Port 825 fix (SASRT's sync): switch.specs on a build folder with a space in its path; the -T replace took a match the
+  space test had overwritten and broke the link. Its test now runs the whole step.
+- Port 971: a tall colour-grading LUT strip takes the LUT copy-back of port 937 (spacemarine-nx: Space Marine's 32x32x32 grade is a
+  32x1024 strip resolved to 2D and sampled as 3D; port 937 stopped at 64 rows). `spacemarine_renut_lut_tall` (on): width 1..64,
+  height 65..1024, only for a destination a 3D fetch was noted over. The peer's own way (a host-side tiling inverse with a GPU wait)
+  is not taken. tools/tests/lut_shape_test.cpp.
+- Port 972: an alternate-format resolve cache (spacemarine-nx): a resolve destination that changes host format at one address is
+  parked, not retired, and taken back when the format comes round (at most 16 textures, 48 MB). `spacemarine_renut_resolve_alt_cache`,
+  OFF (not measured alone). tools/tests/alt_resolve_rule_test.cpp.
+- Port 973: tools/store_cards.py leaves the card off a D-form store through a register set to r1 on its straight line, and off a
+  store through one set to r1 with no constant (spacemarine-nx: 236,534 stack stores plain in its 147 files). The same rule port 74
+  had for `ea` stores. `SPACEMARINE_CARDS_DFORM_DERIVED=0`: as before. tools/tests/store_cards_dform_derived_test.py.

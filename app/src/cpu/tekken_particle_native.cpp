@@ -46,6 +46,7 @@
 // and snow stages ran clean at the same ~42 fps, so it bought nothing measurable there (docs/switch-port-log.md).
 // 2026-11-23: that freeze was the RainCondvar pulse race (thread_pulse_latch_names), not this code; with the latch in
 // place it measured +4.7 / +5.3 fps, and the Switch build turns it on in app/katamari_switch_defaults.toml.
+#include "cpu/tekken_card_mark.h"
 #include "renut_engine/gpu/render/render_census.h"
 
 REXCVAR_DEFINE_BOOL(tekken_native_particles, false, "Tekken6/CPU",
@@ -101,7 +102,7 @@ struct Mem {
   }
   float F32(u32 a) const { return std::bit_cast<float>(U32(a)); }
   double D(u32 a) const { return double(F32(a)); }  // lfs (flush mode off)
-  void Card(u32 a) const { base[a >> 12] = 0; }
+  void Card(u32 a) const { tekken::MarkCard(base, a); }
   void SetU32(u32 a, u32 v) const {
     const u32 w = __builtin_bswap32(v);
     std::memcpy(At(a), &w, 4);
@@ -476,7 +477,7 @@ inline u32 Take(const Mem& m, Slots& s, u32 counter, bool first) {
 inline void CallGuest(PPCContext& ctx, uint8_t* base, PPCFunc* f, u32 frame, u32 lr) {
   ctx.r1.u64 = frame;
   ctx.lr = lr;
-  f(ctx, base);
+  rex::ppc::CallGuest(f, ctx, base);  // tekken6-nx (2026-12-18, base sync): x27 set (fixed_ctx.h)
 }
 
 constexpr u32 kFlag = 0x82935C1C;     // both: 1 = paused, the 10F0 also stops at any non-zero
@@ -1115,7 +1116,7 @@ void Check(PPCContext& __restrict ctx, uint8_t* base, const Layout& L) {
   const u32 E = ctx.r3.u32;
   const u32 n = m.U32(E + L.count_off);
   if (m.U32(kFlag) == 1 || n == 0 || n > 20000) {
-    L.original(ctx, base);
+    rex::ppc::CallGuest(L.original, ctx, base);
     return;
   }
   constexpr u32 kRng = 0x829C4C90;
@@ -1133,7 +1134,7 @@ void Check(PPCContext& __restrict ctx, uint8_t* base, const Layout& L) {
   const Span bpre = Save(m, block + 28, 12);
   PPCContext* saved = new PPCContext(ctx);
   // The original.
-  L.original(ctx, base);
+  rex::ppc::CallGuest(L.original, ctx, base);
   const u32 ca1 = L.counter_a ? m.U32(L.counter_a) : 0, cb1 = m.U32(L.counter_b);
   const u32 da = ca1 - ca0, db = cb1 - cb0;
   if (da > n || db > n) {  // a counter reset, or moved far by other threads: nothing to replay
@@ -1167,7 +1168,7 @@ void Check(PPCContext& __restrict ctx, uint8_t* base, const Layout& L) {
     // from: test runs only), to measure what the harness itself reports when both sides run the same code.
     if (L.counter_a) m.SetU32(L.counter_a, ca0);
     m.SetU32(L.counter_b, cb0);
-    L.original(ctx, base);
+    rex::ppc::CallGuest(L.original, ctx, base);
     slots.taken_a = L.counter_a ? m.U32(L.counter_a) - ca0 : 0;
     slots.taken_b = m.U32(L.counter_b) - cb0;
   } else {
@@ -1296,7 +1297,7 @@ void Dispatch(PPCContext& __restrict ctx, uint8_t* base, const Layout& L) {
   }
   // The native needs the frame 16-byte aligned (the original's lvx / lvlx of its stack temporaries assume it).
   if ((ctx.r1.u32 & 0xF) != 0) [[unlikely]] {
-    L.original(ctx, base);
+    rex::ppc::CallGuest(L.original, ctx, base);
     return;
   }
   if (renut::gpu::render_census::Enabled()) {
@@ -1314,7 +1315,7 @@ void Dispatch(PPCContext& __restrict ctx, uint8_t* base, const Layout& L) {
     Slots s;
     L.native(ctx, base, s);
   } else {
-    L.original(ctx, base);
+    rex::ppc::CallGuest(L.original, ctx, base);
   }
 }
 

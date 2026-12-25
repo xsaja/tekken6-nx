@@ -3,6 +3,99 @@
 The Switch port in the order it was done: what was found, what changed, how it was checked and what the console
 measured. It started as the notes of a stall in Ryujinx (2026-11-09), hence the first sections.
 
+## 2026-12-22: features from nfsmw-nx
+
+Built on 2026-12-25. On the PC the game runs with them through a whole fight. Not checked there: the performance panels (the
+PC build's app dialogs draw into another Dear ImGui context, so they do not show), and the Switch-only parts: the updater's
+download and install, Frame Tap, shaders in memory. Those need the console.
+
+### Renderer and system fixes (from nfsmw-nx 2.0.0 and 2.0.1, StevensND, GPL-3.0)
+
+- **CPU-written textures hashed whole** (`render/textures.cpp`, `WholeHash3D`; nfsmw-nx 32962143; key
+  `tekken_texture_whole_hash`, on): with the store cards on, a texture the CPU wrote is hashed whole when a page of it
+  was written, not only at its ends and probes. A texture loaded where another was, with the same ends, could keep the
+  old picture (NFSMW: the previous course's route on its track map). A candidate for the HUD and picture faults seen
+  since 2.0 (rank plates, the RUSH roulette); to be checked on the console.
+- **Switch Frame Tap** (nfsmw-nx `docs/switch-frame-tap.md`): the swapchain's images in one GPU block of exactly their
+  size with ordinary memory on each side (`plume_deko3d.cpp` `makeIsolatedBlock`, `plume_deko3d_commands.cpp`); handled
+  faults stay handled with a debugger attached (`exception_handler_switch.cpp`, `__nx_exception_ignoredebug = 1`); the
+  swapchain images were already uncompressed (`ssasr_present_uncompressed`) and the dequeued-ahead image already went
+  back before a swapchain is destroyed. Not ported: moving a heavy core-3 thread off core 3 while streaming (this port
+  has no such thread pinned by the overlay).
+- **The window's format reset before a swapchain is made again** (nfsmw-nx issue 38; docking, undocking): libnx leaves
+  it at 0 after releasing the buffers, and firmware 23.0.1 refuses the new swapchain's first dequeue (2359-0001). A
+  failed dequeue is now written to `rex_stderr.log` and a failed one made ahead is asked again (`switch_perf.cpp`).
+- **Shader files in memory** (`banjo_renut_deko3d.cpp`, nfsmw-nx issue 18; keys `tekken_shaders_in_memory`, on, and
+  `tekken_shaders_in_memory_max_mb`, 160): the DKSH cache (about 100 MB here) and the GLSL package are read whole at
+  the start; shaders compiled while playing are written by the cache's own thread every 5 s, so no drawing thread
+  waits for the SD card. A file larger than the limit is read from the card as before.
+- `rex_profile.log` is written only at `log_level` info or lower (`switch_perf.cpp`).
+
+### Save backups (from nfsmw-nx 2.0.1, StevensND, GPL-3.0)
+
+`app/src/tekken6_save_backup.{h,cpp}` (built, not yet tried on the console).
+
+- The save is `renut/<profile>/4E4D07FC/00000001/TK65SaveData` (`MAINDATA.SAV`, `GHOST.SAV`, `REPLAY.SAV`, about 13 MB)
+  and the achievements `renut/achievements/4E4D07FC.toml`, under the NRO's folder.
+- Rows at the end of the menu's Settings tab: back up now, choose a backup, restore it (or cancel a pending restore),
+  delete it; restore and delete ask twice. A backup is `save_backups/<date_time>/` with the saved games, their headers,
+  the title's profile settings and the achievements. None is deleted automatically.
+- A backup is made with the content manager's new save lock (`TryLockSaves`) and refused while the game has a save open.
+  It is made on the UI thread, so the picture may stop for a moment.
+- A restore is done at the next start, before the XEX is loaded (`OnLoadXexImage`): the current state is kept as
+  `<date>_before_restore`, the backup is copied beside each folder (`.restoring`), then they are swapped; an interrupted
+  swap is finished at the following start. The backup's achievements are added to the unlocked ones.
+
+### The performance panels (from nfsmw-nx 2.0.0, GPL-3.0)
+
+`app/src/tekken6_perf_panel.{h,cpp}` and `tekken6_perf_threads.cpp` (built, not yet tried on the console).
+
+- Two rows of the game menu: "Performance readout" (`tekken_profiler_panels`, false) shows FPS and the game thread's,
+  render thread's and GPU's ms in a corner during play; "Profiler windows" (`tekken_profiler_windows`, false) adds the
+  "Profiler" and "Profiler (Tekken 6)" windows (graph, frame pacing, waits, CPU by thread and core). No button combo:
+  L and R are fight buttons.
+- The windows can be dragged and resized by touch; the layout is kept in `perf_panels.txt` beside the config.
+- The figures are the ones `renut::frame_stats` and `banjo::profiler` already count, so nothing was added to the
+  renderer; off, the dialog asks for no frame. The thread list is `RexSwitchPerfListThreads` (`switch_perf.cpp`).
+- Not ported: moving the windows with the controller (L+R and the sticks) and the ring thread's stage sampler (the base
+  has its own stage census, `blur_renut_diag_stage_census`).
+
+### The in-game updater (from nfsmw-nx 2.0.0, StevensND, GPL-3.0)
+
+`app/src/tekken6_update.h` and `tekken6_update{,_merge,_ui}.cpp` (built, not yet tried on the console). Switch only;
+on the PC the check never starts.
+
+- A thread (core 3, priority 0x3E) waits for the menus, asks `tekken_update_url` (the releases API's `latest`) and,
+  if the tag is a later version than the build's (`TEKKEN6_VERSION`, set in `app/CMakeLists.txt`), shows a notice for
+  20 s in a corner and a first row in the game menu that opens the card. Nothing is downloaded until "Update".
+- "In the menus" has no hook of the game's: it is 45 s after the start and 3 s without a character skinning job
+  (`cpu/tekken_skin_native.cpp`), so it also takes in loading screens and movies.
+- The NRO goes to `tekken6-nx.nro.new`, is checked against the asset's SHA-256 (size and `NRO0` too), then installed ->
+  `.old`, new -> installed. `tekken6.toml` is merged with the new default read from inside the new NRO (between its
+  first comment line and `# tekken6.toml: end of the default`, both in `app/katamari_switch.toml`): what the player
+  changed is kept, the previous file stays in `.old`. Saves and `game_root` are not touched.
+- "Don't notify me about this version" writes `tekken_update_skip`; the menu row stays. `tekken_update_check = false`
+  turns the whole check off. For a test without a release, `tekken_update_url` may be a path on the SD card that starts
+  with `/` (a saved API answer; its `browser_download_url` may be such a path too).
+- Libraries: devkitPro's curl (`switch-curl`, over the console's SSL service) and zlib; no mbedTLS.
+
+### Publishing a release for it
+
+1. Raise `TEKKEN6_VERSION` and tag the release `vX.Y.Z` (digits only; a suffix such as `-beta` is never offered). It
+   must be the repository's "latest" release (not a draft nor a pre-release).
+2. Attach the NRO as `tekken6-nx.nro` (and `LICENSES.txt` as before). GitHub fills the asset's `digest` (`sha256:...`)
+   itself; without it the version is not offered. No toml asset is needed.
+3. In the release notes, the news go in a comment GitHub does not show (up to 6 lines a language; codes en fr de it es
+   pl ru pt ja ko zh-Hans zh-Hant; English is the fallback). Without it, the first lines that start with a dash.
+
+       <!-- tekken6-nx-news
+       {"en": ["..."], "es": ["..."]}
+       -->
+
+4. The shaders rule: when the installer's shader package (`deko3d_glsl.bin`, `kInstalledTag`) changes, raise `kShaders`
+   in `app/src/tekken6_update.h` and add `"shaders": N` to that comment (the same number). Older builds then download
+   nothing and send the player to the web installer.
+
 ## The Switch NRO stalls at ~0 fps in Ryujinx (2026-11-09)
 
 Read first: `docs/plan.md`, `docs/progress.md` (Phase 3), `docs/tekken6-notes.md`. Last commit when this was written: `9488268e`.

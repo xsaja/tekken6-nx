@@ -74,6 +74,14 @@ REXCVAR_DEFINE_BOOL(kernel_suspend_counts_exact, true, "Kernel",
                     "the base's 8-bit count wrapped to 0), NtSuspendThread writes the count only when it succeeds, and "
                     "KeResumeThread returns the previous count, not a status. false: as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(kernel_suspend_counts_signed, true, "Kernel",
+                    "Port 978 (rr6-nx's sync, 2026-12-19; with kernel_suspend_counts_exact): the 8-bit suspend count read "
+                    "as signed. On Windows a resume of a running thread takes the count below 0 (255 = -1: a resume "
+                    "waiting); a suspend from there is allowed and stops the thread only when the count becomes positive, "
+                    "and a resume wakes the host thread only when the count was positive. Before, the count stuck at 127 "
+                    "or 255 and a worker resumed by itself slept for good (Ridge Racer 6's PC 'Now Loading' hang, about "
+                    "one run in four). The Switch's counts never go below 0. false: port 579 as taken")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(kernel_release_counts_exact, true, "Kernel",
                     "Port 579 (upstream f668146): NtReleaseSemaphore writes the previous count only when it succeeds, and "
                     "NtCancelTimer writes its state as the one byte the caller gave (the base wrote 4 bytes, 3 of them "
@@ -1042,6 +1050,10 @@ uint32_t xeKeWaitForSingleObject(void* object_ptr, uint32_t wait_reason, uint32_
     assert_always();
     return X_STATUS_ABANDONED_WAIT_0;
   }
+  // mua-nx (2026-12-04, kevent_guest_reset): a reset the game wrote into the event's header by hand.
+  if (object->type() == XObject::Type::Event) {
+    static_cast<XEvent*>(object.get())->SyncGuestReset();
+  }
 
   X_STATUS result = object->Wait(wait_reason, processor_mode, alertable, timeout_ptr);
 
@@ -1162,6 +1174,19 @@ namespace {
 }
 }  // namespace
 
+// renut-ultimate (2026-12-18, A/B 745): the object table from the kernel fast line (kernel_state()'s, kept once known).
+[[gnu::always_inline]] inline rex::system::util::ObjectTable* FastObjectTable() {
+  rex::kernel::KernelFastLine& k = rex::kernel::g_kernel_fast;
+  void* t = k.table.load(std::memory_order_relaxed);
+  if (!t || (k.off.load(std::memory_order_relaxed) & 1u)) [[unlikely]] {
+    const bool keep = !t;  // (the off half asks every time and stores nothing: no store to the line at every call)
+    t = REX_KERNEL_OBJECTS();
+    if (keep)
+      k.table.store(t, std::memory_order_relaxed);
+  }
+  return static_cast<rex::system::util::ObjectTable*>(t);
+}
+
 // (handle r3, mode r4, alertable r5, timeout r6)
 void NtWaitForSingleObjectEx_raw(PPCContext& ctx, uint8_t* base) {
   if (rex::kernel::g_wait_gate.load(std::memory_order_acquire) == ctx.host_counters[PPCContext::kWaitGateSlot] &&
@@ -1169,8 +1194,8 @@ void NtWaitForSingleObjectEx_raw(PPCContext& ctx, uint8_t* base) {
     // A wait that may block publishes the thread's open draw run first, a poll only when it finds nothing
     // (prototype_poll_keeps_draw_run), as the entry does. Zero is zero in either byte order.
     if (ctx.r6.u32 == 0 || *rex::memory::GuestPtr<const uint64_t*>(base, ctx.r6.u32) != 0)
-      rex::kernel::RunGuestBlockHook();
-    if (REX_KERNEL_OBJECTS()->Peek(ctx.r3.u32, ctx.host_counters[PPCContext::kHandleStripeSlot],
+      rex::kernel::RunGuestBlockHookFast();  // (A/B 746)
+    if (FastObjectTable()->Peek(ctx.r3.u32, ctx.host_counters[PPCContext::kHandleStripeSlot],  // (A/B 745)
                                    [](XObject* object) {
                                      rex::thread::SemaphoreWord* word = object->fast_semaphore();
                                      return word != nullptr && word->TryTake();
@@ -1190,7 +1215,7 @@ void NtReleaseSemaphore_raw(PPCContext& ctx, uint8_t* base) {
   if ((rex::kernel::g_wait_gate.load(std::memory_order_relaxed) & kReasons) == 0 &&
       units - 1u < rex::thread::SemaphoreWord::kMost) [[likely]] {
     int32_t previous = 0;
-    if (REX_KERNEL_OBJECTS()->Peek(ctx.r3.u32, ctx.host_counters[PPCContext::kHandleStripeSlot],
+    if (FastObjectTable()->Peek(ctx.r3.u32, ctx.host_counters[PPCContext::kHandleStripeSlot],  // (A/B 745)
                                    [units, &previous](XObject* object) {
                                      rex::thread::SemaphoreWord* word = object->fast_semaphore();
                                      return word != nullptr &&
@@ -1233,6 +1258,9 @@ u32 KeWaitForMultipleObjects_entry(u32 count, mapped_u32 objects_ptr, u32 wait_t
     auto object_ref = XObject::GetNativeObject<XObject>(REX_KERNEL_STATE(), object_ptr);
     if (!object_ref) {
       return X_STATUS_INVALID_PARAMETER;
+    }
+    if (object_ref->type() == XObject::Type::Event) {  // mua-nx (2026-12-04): kevent_guest_reset
+      static_cast<XEvent*>(object_ref.get())->SyncGuestReset();
     }
 
     objects[n] = std::move(object_ref);

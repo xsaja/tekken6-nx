@@ -23,6 +23,9 @@
 #include "profiler/profiler.h"
 #include "profiler/profiler_overlay.h"
 #include "game_menu.h"  // blur-nx (2026-11-18): the game menu (A+B+X+Y+L+R, F8)
+#include "tekken6_update.h"  // tekken6-nx (2026-12-22): the new version's notice and update (Switch)
+#include "tekken6_perf_panel.h"  // tekken6-nx (2026-12-22): the performance panels
+#include "tekken6_save_backup.h"  // tekken6-nx (2026-12-22): the save backups' pending restore
 #include "shader_prep_screen.h"  // S4ep2-XBLA-nx: the "Preparing shaders" screen (s4ep2_prepare_shaders_list)
 #include "me/me_native_system.h"
 // banjo-nx (2026-10-16): Renut's Direct3D-level renderer, the boot choice banjo_renderer = "renut"
@@ -181,6 +184,17 @@ public:
         // asks for no ImGui frame while closed (WantsFrame), so the drawer builds none for it then.
         game_menu_ = std::make_unique<blur::GameMenuDialog>(drawer, config_path(), [this] { return runtime(); },
                                                             [this] { return immediate_drawer(); });
+        // tekken6-nx (2026-12-22, from nfsmw-nx 2.0.0): the updater's notice and card. Closing the game is asked for
+        // outside the draw (the close runs OnShutdown, which destroys this dialog).
+        update_dialog_ = tekken6::update::MakeDialog(
+            drawer, config_path(), [this] { return game_menu_ ? game_menu_->LanguageRow() : 0; },
+            [this] {
+              app_context().CallInUIThreadDeferred([this] {
+                if (window()) window()->RequestClose();
+              });
+            });
+        // tekken6-nx (2026-12-22, from nfsmw-nx 2.0.0): the performance panels (tekken_profiler_panels).
+        perf_dialog_ = tekken6::perf_panel::MakeDialog(drawer, config_path());
 #if !REX_PLATFORM_SWITCH
         path_wizard_ = new PathSetupWizard(drawer);
         drawer->AddDialog(path_wizard_);
@@ -284,6 +298,10 @@ public:
     // tekken6-nx: the game's 364 vtable tail-call thunks, and the disk the retail storage bootstrap looks for. It reads
     // the raw volume sector at 0x800 from Partition1's root handle, then opens \Device\Image and Partition0 (an empty
     // NullDevice in the SDK) as roots of its DATA*.IDX/BIN opens: both are the extracted disc here.
+    // tekken6-nx (2026-12-22, from nfsmw-nx 2.0.1): a restore asked for in the game menu, before the game reads anything
+    // (the achievements are read as the XEX loads).
+    void OnLoadXexImage(std::string&) override { tekken6::saves::ApplyPendingRestore(runtime()); }
+
     void OnPostLoadXexImage() override {
         tekken6::InstallVtableThunks(runtime());
         auto* fs = runtime() ? runtime()->file_system() : nullptr;
@@ -311,6 +329,8 @@ public:
 
     void OnPostSetup() override {
         REXLOG_INFO("[build] {}", RexAppBuildStamp());  // port 193 (TFU-nx's): ties this log to its build
+        // tekken6-nx (2026-12-22): asks for a newer release once the game is in its menus (tekken_update_check).
+        tekken6::update::Start(config_path(), std::string(DefaultConfigFile()));
         // blur-nx (2026-11-17, #220; renut-ultimate port 151): the small-block arena, blur_small_alloc_mb (32 MB by
         // default, Blur's size; 0 in a game's toml turns it off). Before the DLC install, as Blur has it.
         blur::small_alloc::Enable();
@@ -383,6 +403,8 @@ public:
         // ImGui::IsAnyMouseDown (~GameMenuDialog -> ~ImGuiDialog -> ImGuiDrawer::ClearInput). The game menu first, as
         // Peggle's fix; the overlays the same way. OnDestroy runs this on the UI thread, where the overlay pump records
         // them (app_integration.cpp); port 159's close path runs it on a worker while the UI thread waits for it.
+        update_dialog_.reset();  // tekken6-nx (2026-12-22)
+        perf_dialog_.reset();    // tekken6-nx (2026-12-22)
         game_menu_.reset();
         profiler_dialog_.reset();
         fps_dialog_.reset();
@@ -487,6 +509,8 @@ private:
     std::unique_ptr<FpsOverlayDialog> fps_dialog_;
     std::unique_ptr<ProfilerOverlayDialog> profiler_dialog_;
     std::unique_ptr<blur::GameMenuDialog> game_menu_;  // blur-nx (2026-11-18)
+    std::unique_ptr<rex::ui::ImGuiDialog> update_dialog_;  // tekken6-nx (2026-12-22): tekken6_update_ui.cpp
+    std::unique_ptr<rex::ui::ImGuiDialog> perf_dialog_;    // tekken6-nx (2026-12-22): tekken6_perf_panel.cpp
     std::thread census_reporter_;  // port 395 (Gears-NX): the census under the emulated GPU (OnPostSetup)
     std::thread apm_thread_;       // port 395 (Gears-NX): the handheld GPU profile (OnPreSetup)
     std::atomic<bool> census_stop_{false};
